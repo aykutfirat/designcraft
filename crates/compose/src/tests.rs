@@ -7189,6 +7189,32 @@ fn a_slightly_skewed_frame_sets_a_cap_height_first_line_like_its_rectangle() {
     assert!((a.baseline - b.baseline).abs() < 1e-6, "{} vs {}", a.baseline, b.baseline);
 }
 
+/// A rounded-corner frame whose radius lies within its inset, sized so its last line's baseline
+/// sits on the bottom inset (a hair past it, as frame geometry and leading sums round), sets that
+/// line as its rectangle does. The inset test sampled the outline exactly an inset below the
+/// baseline, on the frame's own edge, and read it as outside: the last line was lost.
+#[test]
+fn a_rounded_frame_sets_a_last_line_on_its_bottom_inset_like_its_rectangle() {
+    use designcraft_geom::corners::{CornerOptions, CornerShape};
+    let inset = 13.5;
+    let tall = Rect::new(0.0, 0.0, 300.0, 400.0);
+    let (d, sid, _) = shaped_doc(designcraft_geom::shapes::rectangle(tall), tall, inset);
+    let cs = compose_story(&d, sid, &ComposeOptions::default());
+    let third = all_lines(&cs)[2].baseline;
+    for past in [0.0, 0.002] {
+        let r = Rect::new(0.0, 0.0, 300.0, third - past + inset);
+        let set = |rounded: bool| {
+            let (mut d, sid, fid) = shaped_doc(designcraft_geom::shapes::rectangle(r), r, inset);
+            if rounded {
+                d.item_mut(fid).unwrap().corners = CornerOptions::uniform(CornerShape::Rounded, 12.0);
+            }
+            all_lines(&compose_story(&d, sid, &ComposeOptions::default())).len()
+        };
+        assert_eq!(set(false), 3, "past {past}");
+        assert_eq!(set(true), 3, "past {past}: the rounded frame holds the line on its bottom inset");
+    }
+}
+
 #[test]
 fn triangle_frame_lines_widen_downward() {
     use designcraft_geom::{Anchor, PathData, Point, SubPath};

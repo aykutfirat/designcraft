@@ -88,10 +88,14 @@ impl FrameOutline {
             }
         }
         if d > 0.0 {
+            // The farthest heights are a hair short of `d` away: there the inset circle's chord is
+            // empty, and a frame edge exactly `d` below or above the band (a line set on the inset)
+            // would read as outside the frame.
+            let reach = d * (1.0 - 1e-6);
             for k in 0..=CAP_SAMPLES {
                 let t = k as f64 / CAP_SAMPLES as f64;
-                ys.push(lo + t * d);
-                ys.push(y1 + t * d);
+                ys.push(y0 - t * reach);
+                ys.push(y1 + t * reach);
             }
         }
         ys.sort_by(f64::total_cmp);

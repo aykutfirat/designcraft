@@ -1612,7 +1612,7 @@ fn compose_with_db(doc: &Document, story: &Story, frames: &[FrameSpec], opts: &C
                 } else {
                     0.0
                 };
-                let fits = baseline + fit_descent <= col.y1 - reserve + 0.01 && !capped;
+                let fits = baseline + fit_descent <= col.y1 - reserve + FIT_EPS && !capped;
                 if !fits {
                     if cur.can_next_sub() {
                         g0 = s;
@@ -2989,6 +2989,10 @@ struct Jump {
     step: f64,
 }
 
+/// How far (pt) a line's baseline may pass its column's bottom and still fit: float error in
+/// frame geometry and leading sums (a frame InDesign fitted to its last line).
+const FIT_EPS: f64 = 0.01;
+
 /// Slack for float error when a line is tested against a Jump Object wrap's edges.
 const JUMP_EPS: f64 = 1e-6;
 
@@ -3057,7 +3061,7 @@ fn wrap_slot(
             }
             next
         };
-        if b.is_nan() || b > col.y1 {
+        if b.is_nan() || b > col.y1 + FIT_EPS {
             return None;
         }
     }
@@ -3079,10 +3083,12 @@ fn free_slots(f: &FrameSpec, col: Rect, y0: f64, y1: f64, desc: f64, size: f64, 
     let mut free = match &f.outline {
         Some(o) => {
             // Above the column's top the line's ascent may reach into the top inset, as in a
-            // rectangular frame (a tall first line set by its cap height).
-            let band = o.intervals(col.x0, col.x1, y0.max(col.y0).min(y1), y1);
+            // rectangular frame (a tall first line set by its cap height). A baseline a rounding
+            // error past the column's bottom is on it, as the line's fit test takes it.
+            let base = if y1 > col.y1 && y1 <= col.y1 + FIT_EPS { col.y1 } else { y1 };
+            let band = o.intervals(col.x0, col.x1, y0.max(col.y0).min(base), base);
             let desc = desc.max(0.0);
-            if desc > 0.0 && !band.is_empty() { outline::intersect(&band, &o.intervals_within(col.x0, col.x1, y1, y1 + desc, 0.0)) } else { band }
+            if desc > 0.0 && !band.is_empty() { outline::intersect(&band, &o.intervals_within(col.x0, col.x1, base, base + desc, 0.0)) } else { band }
         }
         None => vec![(col.x0, col.x1)],
     };
