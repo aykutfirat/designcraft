@@ -1513,13 +1513,16 @@ fn table_rows_fit_their_content() {
     assert!(tf.strokes.len() >= 4 * 3 + 4);
 }
 
+/// A table keeps its column widths, as in InDesign: wider than its text column, it overhangs the
+/// column instead of being squeezed into it (squeezed rows grow taller, and a table in a frame
+/// sized for it lost its last rows).
 #[test]
-fn table_columns_scale_to_the_text_column() {
+fn table_columns_keep_their_widths_wider_than_the_text_column() {
     let (d, sid, _) = table_doc(Rect::new(0.0, 0.0, 200.0, 1000.0), filled(2, 4, 0, 600.0));
     let cs = compose_story(&d, sid, &ComposeOptions::default());
     let tf = &cs.frames[0].tables[0];
-    assert!((tf.rect.width() - 200.0).abs() < 1e-6, "{}", tf.rect.width());
-    assert!((tf.cell(0, 3).unwrap().rect.x1 - 200.0).abs() < 1e-6);
+    assert!((tf.rect.width() - 600.0).abs() < 1e-6, "{}", tf.rect.width());
+    assert!((tf.cell(0, 3).unwrap().rect.x1 - 600.0).abs() < 1e-6);
     // A narrow table keeps its widths.
     let (d, sid, _) = table_doc(Rect::new(0.0, 0.0, 400.0, 1000.0), filled(2, 2, 0, 100.0));
     let cs = compose_story(&d, sid, &ComposeOptions::default());
@@ -1558,6 +1561,39 @@ fn table_rows_break_across_frames_with_header_repeat() {
     t.insert_rows(5, 30);
     let cs = compose_story(&d, sid, &ComposeOptions::default());
     assert!(cs.is_overset());
+}
+
+/// A table that starts with one row in a narrow frame and goes on into a wide frame sized for the
+/// rest keeps its column widths throughout, so its later rows fit: squeezed to the narrow frame's
+/// measure, its text wrapped, its rows grew and the last ones were lost.
+#[test]
+fn a_table_starting_in_a_narrow_frame_keeps_its_widths_and_fits_the_wide_one() {
+    let table = || {
+        let mut t = designcraft_doc::Table::new(77, 8, 4, 0, 0, 400.0);
+        for r in 0..t.nrows() {
+            for c in 0..t.ncols() {
+                t.cell_mut(r, c).unwrap().text.insert(0, "Once every few months");
+            }
+        }
+        t
+    };
+    // The rows' heights at the table's own widths.
+    let (d, sid, _) = table_doc(Rect::new(0.0, 0.0, 400.0, 1000.0), table());
+    let cs = compose_story(&d, sid, &ComposeOptions::default());
+    let h: Vec<f64> = (0..8).map(|r| cs.frames[0].tables[0].cell(r, 0).unwrap().rect.height()).collect();
+    let mut d = Document::new(&NewDocument::default());
+    let lid = d.default_layer();
+    let (f1, sid) = d.add_text_frame(SpreadRef::Doc(0), Rect::new(0.0, 0.0, 120.0, h[0] + 1.0), lid, "", ParaFormat::default()).unwrap();
+    let rest: f64 = h[1..].iter().sum();
+    let (f2, _) = d.add_text_frame(SpreadRef::Doc(0), Rect::new(0.0, 200.0, 400.0, 200.0 + rest + 1.0), lid, "", ParaFormat::default()).unwrap();
+    d.thread(f1, f2).unwrap();
+    d.story_mut(sid).unwrap().insert_table(0, table());
+    let cs = compose_story(&d, sid, &ComposeOptions::default());
+    assert!(!cs.is_overset(), "overset at {:?}", cs.overset_at);
+    let (a, b) = (&cs.frames[0].tables, &cs.frames[1].tables);
+    assert_eq!(a[0].cells.iter().filter(|c| c.col == 0).count(), 1, "one row in the narrow frame");
+    assert!((a[0].rect.width() - 400.0).abs() < 1e-6, "it overhangs the narrow frame: {}", a[0].rect.width());
+    assert_eq!(b[0].cells.iter().filter(|c| c.col == 0).count(), 7);
 }
 
 #[test]

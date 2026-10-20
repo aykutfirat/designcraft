@@ -180,11 +180,11 @@ fn measure_table(
 ) -> Measured {
     let (nr, nc) = (table.nrows(), table.ncols());
     let is_owner = |r: usize, c: usize| owners.get(r * nc + c) == Some(&(r, c));
-    // Column widths: scaled to fit the measure.
+    // Column widths are the table's own, as in InDesign: a table wider than its column overhangs
+    // it rather than being squeezed (a squeezed table's rows grow, and in a frame sized for the
+    // table its last rows were lost).
     let avail = (col_w - pp.left_indent - pp.right_indent).max(1.0);
-    let natural = table.width();
-    let k = if natural > avail && natural > 0.0 { avail / natural } else { 1.0 };
-    let widths: Vec<f64> = table.columns.iter().map(|c| c.width * k).collect();
+    let widths: Vec<f64> = table.columns.iter().map(|c| c.width).collect();
     let total_w: f64 = widths.iter().sum();
     let x_off = pp.left_indent
         + match pp.align {
