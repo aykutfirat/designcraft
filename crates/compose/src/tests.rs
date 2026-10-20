@@ -7160,6 +7160,35 @@ fn rounded_frame_sets_its_last_line_on_the_bottom_inset_like_its_rectangle() {
     assert!(checked > 0, "no height put the last line's descenders into the bottom inset");
 }
 
+/// A frame whose path is a hair off its rectangle (a hand-drawn box) sets a first line placed by
+/// its cap height as its rectangle does: the line's ascent above the cap height reaches into the
+/// top inset there too. Kept a full inset from the outline up to its ascent, the line found no room
+/// and the heading was overset.
+#[test]
+fn a_slightly_skewed_frame_sets_a_cap_height_first_line_like_its_rectangle() {
+    use designcraft_geom::{Anchor, PathData, Point, SubPath};
+    let r = Rect::new(0.0, 0.0, 200.0, 40.0);
+    let skewed = PathData::single(SubPath {
+        anchors: [(0.0, 0.0), (0.2, 40.0), (197.6, 40.0), (200.0, 0.0)].iter().map(|&(x, y)| Anchor::corner(Point::new(x, y))).collect(),
+        closed: true,
+    });
+    let compose = |path: designcraft_geom::PathData| {
+        let (mut d, sid, fid) = doc_with("Heading", r, ParaAttrs::default());
+        let it = d.item_mut(fid).unwrap();
+        it.path = path;
+        it.text_frame_mut().unwrap().options.inset = [10.0; 4];
+        d.story_mut(sid).unwrap().format_chars(0..7, |f| f.over.size = Some(18.0));
+        d.item_mut(fid).unwrap().text_frame_mut().unwrap().options.first_baseline = designcraft_doc::FirstBaseline::CapHeight;
+        compose_story(&d, sid, &ComposeOptions::default())
+    };
+    let plain = compose(designcraft_geom::shapes::rectangle(r));
+    assert!(!plain.is_overset());
+    let skew = compose(skewed);
+    assert!(!skew.is_overset(), "the heading fits the skewed frame as it fits the rectangle");
+    let (a, b) = (&all_lines(&plain)[0], &all_lines(&skew)[0]);
+    assert!((a.baseline - b.baseline).abs() < 1e-6, "{} vs {}", a.baseline, b.baseline);
+}
+
 #[test]
 fn triangle_frame_lines_widen_downward() {
     use designcraft_geom::{Anchor, PathData, Point, SubPath};

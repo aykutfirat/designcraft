@@ -3078,7 +3078,9 @@ fn free_slots(f: &FrameSpec, col: Rect, y0: f64, y1: f64, desc: f64, size: f64, 
     // into the inset, as in a rectangular frame (a last line set on the bottom inset).
     let mut free = match &f.outline {
         Some(o) => {
-            let band = o.intervals(col.x0, col.x1, y0, y1);
+            // Above the column's top the line's ascent may reach into the top inset, as in a
+            // rectangular frame (a tall first line set by its cap height).
+            let band = o.intervals(col.x0, col.x1, y0.max(col.y0).min(y1), y1);
             let desc = desc.max(0.0);
             if desc > 0.0 && !band.is_empty() { outline::intersect(&band, &o.intervals_within(col.x0, col.x1, y1, y1 + desc, 0.0)) } else { band }
         }
