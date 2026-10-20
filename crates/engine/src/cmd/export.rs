@@ -528,7 +528,78 @@ fn raster_effects(it: &designcraft_doc::Item) -> bool {
 /// A copy of `d` where spread-level objects with soft effects are 300 ppi images of their whole
 /// appearance (transparent around them, so they composite over what's behind).
 fn rasterize_effects(d: &designcraft_doc::Document, cache: &designcraft_compose::Cache) -> (Option<designcraft_doc::Document>, usize) {
-    rasterize_where(d, cache, 300.0, true, |it| raster_effects(it) && !threaded(d, it))
+    let (out, n) = rasterize_where(d, cache, 300.0, true, |it| raster_effects(it) && !threaded(d, it));
+    let Some(mut out) = out else { return (None, n) };
+    keep_live_text(d, cache, &mut out);
+    (Some(out), n)
+}
+
+/// Whether a rasterised text frame can keep its text live: its soft effects lie outside it (a
+/// drop shadow, an outer glow) and it is drawn opaque and unblended, so its text drawn again on
+/// top of its image looks the same.
+fn live_text_over_image(it: &designcraft_doc::Item) -> bool {
+    let e = &it.effects;
+    it.text_frame().is_some()
+        && !it.knockout
+        && it.opacity >= 0.999
+        && it.blend == designcraft_color::BlendMode::Normal
+        && (e.drop_shadow.on || e.outer_glow.on)
+        && !(e.feather > 0.0 || e.inner_shadow.on || e.inner_glow.on || e.bevel.on || e.satin.on || e.directional_feather.on || e.gradient_feather.on)
+}
+
+/// After [`rasterize_where`] turned text frames with soft effects into images, their text was
+/// gone from the PDF: not selectable, searchable or tagged. For a frame whose effects lie outside
+/// it, the image (re-rendered without the text when the frame's fill hides what's behind the text)
+/// keeps the effects, fill and stroke, and the frame itself goes back on top of it, without its
+/// effects, fill and stroke, so the text stays live.
+fn keep_live_text(d: &designcraft_doc::Document, cache: &designcraft_compose::Cache, out: &mut designcraft_doc::Document) {
+    use designcraft_doc::{Content, Fill, Item, Stroke, WrapMode};
+    for si in 0..out.spreads.len() {
+        let Some(orig) = d.spreads.get(si) else { continue };
+        let frames: Vec<std::sync::Arc<Item>> = orig
+            .items
+            .iter()
+            .filter(|it| !it.hidden && raster_effects(it) && !threaded(d, it) && live_text_over_image(it))
+            .filter(|it| out.spreads[si].items.iter().all(|x| x.id != it.id))
+            .cloned()
+            .collect();
+        for it in frames {
+            let name = format!("effects-{}.png", it.id.0);
+            // The image item that replaced it.
+            let Some(pos) =
+                out.spreads[si].items.iter().position(|x| x.graphic().and_then(|g| out.assets.get(&g.asset)).is_some_and(|a| a.name == name))
+            else {
+                continue;
+            };
+            if !it.fill.is_none() {
+                // Re-render the image without the text: the fill covers what lies under the text.
+                let mut blank = d.clone();
+                if let Some(x) = blank.item_mut(it.id) {
+                    x.content = Content::Unassigned;
+                }
+                let (img, _) = rasterize_where(&blank, cache, 300.0, false, |x| x.id == it.id);
+                let new_asset = img.as_ref().and_then(|b| {
+                    b.spreads.get(si)?.items.iter().find_map(|x| x.graphic().and_then(|g| b.assets.get(&g.asset)).filter(|a| a.name == name).cloned())
+                });
+                let old = out.spreads[si].items.get(pos).and_then(|x| x.graphic()).map(|g| g.asset);
+                if let (Some(a), Some(old)) = (new_asset, old)
+                    && let Some(slot) = out.assets.get_mut(&old)
+                {
+                    let mut a = (*a).clone();
+                    a.id = old;
+                    *slot = std::sync::Arc::new(a);
+                }
+            }
+            let mut live = (*it).clone();
+            live.effects = Default::default();
+            live.fill = Fill::none();
+            live.stroke = Stroke::none();
+            // The wrap stays with the stand-in the rasteriser left.
+            live.wrap.mode = WrapMode::None;
+            let osp = std::sync::Arc::make_mut(&mut out.spreads[si]);
+            osp.items.insert(pos + 1, std::sync::Arc::new(live));
+        }
+    }
 }
 
 /// A copy of `d` where the spread-level objects `pred` picks are images of their appearance at

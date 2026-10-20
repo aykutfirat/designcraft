@@ -789,6 +789,31 @@ fn export_pdf_of_the_sample() {
     assert!(s.execute("file.exportPdf", &json!({"standard": "bogus"})).is_err());
 }
 
+/// A text frame with a drop shadow goes into the PDF as an image of its shadow, fill and stroke
+/// with its text live on top (selectable, searchable), for a filled frame and for one without a
+/// fill. Before, the whole frame became an image and its text was gone from the PDF.
+#[test]
+fn export_pdf_keeps_the_text_of_a_frame_with_a_drop_shadow() {
+    for filled in [true, false] {
+        let mut s = session();
+        let r = s.execute("frame.create", &json!({"rect": [36, 36, 300, 200], "content": "text", "text": "Shadowed words stay text"})).unwrap();
+        let id = designcraft_doc::ItemId(r["id"].as_u64().unwrap());
+        {
+            let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            let it = doc.item_mut(id).unwrap();
+            it.effects.drop_shadow.on = true;
+            if filled {
+                it.fill = designcraft_doc::Fill::swatch("Paper");
+            }
+        }
+        let r = s.execute("file.exportPdf", &json!({})).unwrap();
+        assert!(r["warnings"].to_string().contains("exported as images"), "{r}");
+        let bytes = cmd::base64_decode(r["base64"].as_str().unwrap());
+        let text: String = pdf_text(&bytes).join("\n");
+        assert_eq!(text.matches("Shadowed words stay text").count(), 1, "filled {filled}: {text:?}");
+    }
+}
+
 #[test]
 fn object_set_flags_and_wrap_invert() {
     let mut s = session();
