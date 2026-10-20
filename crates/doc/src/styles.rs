@@ -519,6 +519,7 @@ impl CellStyle {
     pub fn apply_to(&self, cell: &mut crate::table::Cell) {
         if let Some(v) = &self.fill {
             cell.fill = v.clone();
+            cell.fill_defined = true;
         }
         if let Some(v) = self.fill_tint {
             cell.fill_tint = v;

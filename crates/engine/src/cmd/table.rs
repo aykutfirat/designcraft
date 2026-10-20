@@ -1005,6 +1005,7 @@ fn set_cell(s: &mut Session, p: &Value) -> Result<Value> {
             let Some(cell) = t.cell_mut(r, c) else { continue };
             if let Some(f) = &fill {
                 cell.fill = f.clone();
+                cell.fill_defined = true;
             }
             if let Some(ti) = tint {
                 cell.fill_tint = ti;

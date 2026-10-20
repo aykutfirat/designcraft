@@ -414,8 +414,11 @@ fn emit(
             } else {
                 Rect::new(x0 + colx[c], y, x0 + colx[c + cs], y1)
             };
+            // A cell's own fill, [None] included, wins over the alternating fills.
             let fill = if cell.has_fill() {
                 Some((cell.fill.clone(), cell.fill_tint))
+            } else if cell.fill_defined {
+                None
             } else if body.contains(&r) {
                 let i = r - header;
                 o.alt_rows

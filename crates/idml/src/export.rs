@@ -2769,8 +2769,6 @@ impl<'a> Ex<'a> {
                             if cell.style.is_empty() { designcraft_doc::NO_CELL_STYLE } else { &cell.style },
                         ),
                     )
-                    .attr("FillColor", self.sw(&cell.fill))
-                    .attr("FillTint", pct(cell.fill_tint as f64))
                     .attr("TopInset", num(cell.insets[0]))
                     .attr("LeftInset", num(cell.insets[1]))
                     .attr("BottomInset", num(cell.insets[2]))
@@ -2779,6 +2777,13 @@ impl<'a> Ex<'a> {
                     .attr("FirstBaselineOffset", names::first_baseline_out(cell.first_baseline))
                     .attr("MinimumFirstBaselineOffset", num(cell.first_baseline_min))
                     .attr("RotationAngle", num(cell.rotation));
+                // An unset fill stays unset, so the table's alternating fills still reach the cell.
+                if cell.fill_defined || cell.has_fill() {
+                    ce.set("FillColor", self.sw(&cell.fill));
+                }
+                if cell.fill_defined || cell.has_fill() || cell.fill_tint != 1.0 {
+                    ce.set("FillTint", pct(cell.fill_tint as f64));
+                }
                 for (i, side) in ["TopEdge", "LeftEdge", "BottomEdge", "RightEdge"].iter().enumerate() {
                     // Do not turn absent native defaults into explicit shared-edge candidates.
                     if cell.stroke_defined[i]

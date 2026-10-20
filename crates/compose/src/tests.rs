@@ -1599,6 +1599,24 @@ fn table_fills_and_merged_cells() {
     assert_eq!(tf.cells.len(), 15 - 3);
 }
 
+/// A cell whose fill was set to [None] (locally or by its cell style) stays clear in a banded
+/// row: the page items behind the table show through it, as in InDesign.
+#[test]
+fn a_cell_fill_set_to_none_wins_over_alternating_fills() {
+    let mut t = filled(4, 2, 0, 300.0);
+    t.options.alt_rows = Some(designcraft_doc::AltFills { first: 1, next: 1, ..Default::default() });
+    t.cell_mut(0, 0).unwrap().fill_defined = true;
+    t.cell_mut(2, 1).unwrap().fill_defined = true;
+    let (d, sid, _) = table_doc(Rect::new(0.0, 0.0, 300.0, 1000.0), t);
+    let cs = compose_story(&d, sid, &ComposeOptions::default());
+    let tf = &cs.frames[0].tables[0];
+    assert!(tf.cell(0, 0).unwrap().fill.is_none(), "set to [None]: not banded");
+    assert!(tf.cell(0, 1).unwrap().fill.is_some(), "unset: banded");
+    assert!(tf.cell(2, 0).unwrap().fill.is_some());
+    assert!(tf.cell(2, 1).unwrap().fill.is_none());
+    assert!(tf.cell(1, 0).unwrap().fill.is_none(), "the pattern's unfilled row");
+}
+
 #[test]
 fn tab_leaders_fill_the_gap() {
     let mut doc = designcraft_doc::Document::new(&designcraft_doc::build::NewDocument::default());

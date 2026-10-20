@@ -2204,6 +2204,7 @@ impl<'r> Importer<'r> {
             cell.text = self.story_with_para(StoryId(0), ce, default_para);
             if let Some(fc) = ce.get("FillColor") {
                 cell.fill = self.swatch_ref(fc);
+                cell.fill_defined = true;
             }
             if let Some(tint) = tint(ce.num("FillTint")) {
                 cell.fill_tint = tint;

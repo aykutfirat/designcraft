@@ -182,6 +182,10 @@ pub struct Cell {
     pub fill: String,
     #[serde(default = "full")]
     pub fill_tint: f32,
+    /// The fill was set on the cell or by a cell style, even to [None]: it then wins over the
+    /// table's alternating fills (as a cell style's fill does in InDesign).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fill_defined: bool,
     /// Top, left, bottom, right.
     #[serde(default = "default_insets")]
     pub insets: [f64; 4],
@@ -226,6 +230,7 @@ impl Default for Cell {
             text: Story::new(StoryId(0)),
             fill: no_fill(),
             fill_tint: 1.0,
+            fill_defined: false,
             insets: default_insets(),
             vj: VerticalJustification::Top,
             first_baseline: FirstBaseline::Ascent,

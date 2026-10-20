@@ -2395,6 +2395,43 @@ fn table_local_alternating_fill_off_survives_named_style_roundtrip() {
     }
 }
 
+/// A head row whose cell style sets Fill to [None] in a table with alternating row fills: the
+/// cell style (and a local [None]) wins over the pattern, so the brush artwork placed behind the
+/// table shows through; cells that set no fill still take the pattern, also after a round trip.
+#[test]
+fn a_cell_style_fill_of_none_keeps_its_cells_out_of_the_alternating_fills() {
+    let styles = CASCADE_STYLES.replace(
+        "</RootCellStyleGroup>",
+        r#"<CellStyle Self="CellStyle/Clear Head" Name="Clear Head" FillColor="Swatch/None" FillTint="100"/></RootCellStyleGroup>"#,
+    )
+    .replace(
+        "</RootTableStyleGroup>",
+        r#"<TableStyle Self="TableStyle/Banded" Name="Banded" StartRowFillCount="1" StartRowFillColor="Color/Brand" StartRowFillTint="20" EndRowFillCount="1" EndRowFillColor="Swatch/None"><Properties><BasedOn type="string">$ID/[No table style]</BasedOn></Properties></TableStyle></RootTableStyleGroup>"#,
+    );
+    let story = r#"<idPkg:Story xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging">
+<Story Self="s1"><ParagraphStyleRange><CharacterStyleRange><Table AppliedTableStyle="TableStyle/Banded" HeaderRowCount="0" BodyRowCount="5" ColumnCount="1">
+<Row Name="0"/><Row Name="1"/><Row Name="2"/><Row Name="3"/><Row Name="4"/><Column Name="0" SingleColumnWidth="120"/>
+<Cell Name="0:0" AppliedCellStyle="CellStyle/Clear Head"><ParagraphStyleRange><CharacterStyleRange><Content>Plan</Content></CharacterStyleRange></ParagraphStyleRange></Cell>
+<Cell Name="0:1"><ParagraphStyleRange><CharacterStyleRange><Content>a</Content></CharacterStyleRange></ParagraphStyleRange></Cell>
+<Cell Name="0:2"><ParagraphStyleRange><CharacterStyleRange><Content>b</Content></CharacterStyleRange></ParagraphStyleRange></Cell>
+<Cell Name="0:3"><ParagraphStyleRange><CharacterStyleRange><Content>c</Content></CharacterStyleRange></ParagraphStyleRange></Cell>
+<Cell Name="0:4" FillColor="Swatch/None"><ParagraphStyleRange><CharacterStyleRange><Content>d</Content></CharacterStyleRange></ParagraphStyleRange></Cell>
+</Table></CharacterStyleRange></ParagraphStyleRange></Story></idPkg:Story>"#;
+    let document = import_idml(&fixture_with_table_styles(&styles, story)).unwrap();
+    let again = import_idml(&export_idml(&document)).unwrap();
+    for d in [&document, &again] {
+        let sid = *d.stories.iter().find(|(_, s)| !s.tables.is_empty()).unwrap().0;
+        let table = d.stories[&sid].tables.values().next().unwrap();
+        assert_eq!(table.options.alt_rows.as_ref().map(|f| (f.first, f.next)), Some((1, 1)));
+        let defined: Vec<bool> = (0..5).map(|r| table.cell(r, 0).unwrap().fill_defined).collect();
+        assert_eq!(defined, [true, false, false, false, true]);
+        let cs = designcraft_compose::compose_story(d, sid, &Default::default());
+        let tf = cs.frames.iter().flat_map(|f| &f.tables).next().unwrap();
+        let filled: Vec<bool> = (0..5).map(|r| tf.cell(r, 0).unwrap().fill.is_some()).collect();
+        assert_eq!(filled, [false, false, true, false, false], "rows 0 and 4 set [None]; row 2 is banded");
+    }
+}
+
 #[test]
 fn table_local_fill_counts_enable_inherited_disabled_pattern_colors() {
     let story =
