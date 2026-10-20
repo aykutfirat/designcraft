@@ -7075,10 +7075,53 @@ fn oval_frame_keeps_lines_an_inset_inside_the_outline() {
     let lines = all_lines(&cs);
     assert!(lines.len() >= 6, "{}", lines.len());
     for l in &lines {
-        for p in line_corners(l) {
+        // From the line's top to its baseline the inset is kept; descenders may hang into the
+        // inset (as on a rectangular frame's bottom inset) but stay inside the frame.
+        let (t, base, b) = (l.baseline - l.ascent, l.baseline, l.baseline + l.descent);
+        for p in [(l.x0, t), (l.x1, t), (l.x0, base), (l.x1, base)] {
             assert!(ellipse_clearance(r, p) >= 10.0 - 0.1, "line corner {p:?} closer than the inset: {}", ellipse_clearance(r, p));
         }
+        for p in [(l.x0, b), (l.x1, b)] {
+            assert!(in_ellipse(r, p), "descender corner {p:?} outside the frame");
+        }
     }
+}
+
+/// A rounded-corner frame (corners well inside its insets) sets its last line on the bottom
+/// inset, as its rectangle would: the descenders hang into the inset, not out of the frame.
+#[test]
+fn rounded_frame_sets_its_last_line_on_the_bottom_inset_like_its_rectangle() {
+    use designcraft_geom::corners::{CornerOptions, CornerShape};
+    let corners = CornerOptions::uniform(CornerShape::Rounded, 9.0);
+    let inset = 13.5;
+    let mut checked = 0;
+    // Frame heights where the rectangle's last line hangs its descenders into the bottom inset.
+    for h in 100..160 {
+        let r = Rect::new(0.0, 0.0, 200.0, h as f64);
+        let (plain, psid, _) = shaped_doc(designcraft_geom::shapes::rectangle(r), r, inset);
+        let a = compose_story(&plain, psid, &ComposeOptions::default());
+        let la = all_lines(&a);
+        let Some(last) = la.last() else { continue };
+        if last.baseline + last.descent <= r.y1 - inset + 0.01 {
+            continue;
+        }
+        let (mut shaped, ssid, fid) = shaped_doc(designcraft_geom::shapes::rectangle(r), r, inset);
+        shaped.item_mut(fid).unwrap().corners = corners;
+        let b = compose_story(&shaped, ssid, &ComposeOptions::default());
+        let lb = all_lines(&b);
+        assert_eq!(la.len(), lb.len(), "height {h}: the rounded frame holds as many lines as its rectangle");
+        let outline = designcraft_geom::corners::apply(&designcraft_geom::shapes::rectangle(r), &corners);
+        for l in &lb {
+            for (x, y) in line_corners(l) {
+                assert!(
+                    designcraft_geom::kurbo::Shape::contains(&outline, designcraft_geom::Point::new(x, y)),
+                    "height {h}: ({x}, {y}) outside the frame"
+                );
+            }
+        }
+        checked += 1;
+    }
+    assert!(checked > 0, "no height put the last line's descenders into the bottom inset");
 }
 
 #[test]

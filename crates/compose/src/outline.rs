@@ -69,7 +69,12 @@ impl FrameOutline {
     /// the inset is kept by testing the heights within the inset above and below the band, each
     /// shrunk by the half-chord of an inset-radius circle there.
     pub fn intervals(&self, x0: f64, x1: f64, y0: f64, y1: f64) -> Vec<(f64, f64)> {
-        let d = self.inset;
+        self.intervals_within(x0, x1, y0, y1, self.inset)
+    }
+
+    /// [`FrameOutline::intervals`] keeping `d` (not the frame's inset) from the outline.
+    pub fn intervals_within(&self, x0: f64, x1: f64, y0: f64, y1: f64, d: f64) -> Vec<(f64, f64)> {
+        let d = if d.is_finite() { d.max(0.0) } else { 0.0 };
         if !(y0.is_finite() && y1.is_finite() && x0.is_finite() && x1.is_finite()) || y1 < y0 {
             return vec![];
         }
@@ -139,7 +144,7 @@ fn inside_at(edges: &[(Point, Point)], y: f64) -> Vec<(f64, f64)> {
 }
 
 /// Intersection of two sorted lists of disjoint intervals.
-fn intersect(a: &[(f64, f64)], b: &[(f64, f64)]) -> Vec<(f64, f64)> {
+pub(crate) fn intersect(a: &[(f64, f64)], b: &[(f64, f64)]) -> Vec<(f64, f64)> {
     let mut out = Vec::new();
     let (mut i, mut j) = (0, 0);
     while let (Some(&(a0, a1)), Some(&(b0, b1))) = (a.get(i), b.get(j)) {

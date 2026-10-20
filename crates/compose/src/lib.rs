@@ -3066,9 +3066,14 @@ fn wrap_slot(
 #[allow(clippy::too_many_arguments)]
 fn free_slots(f: &FrameSpec, col: Rect, y0: f64, y1: f64, desc: f64, size: f64, rtl: bool, line_start: usize) -> Vec<(f64, f64)> {
     // A shaped frame: the parts of the band its outline covers (a concave one can give several),
-    // descenders included: they stay inside the frame.
+    // the inset away from it down to the baseline. Descenders stay inside the frame but may hang
+    // into the inset, as in a rectangular frame (a last line set on the bottom inset).
     let mut free = match &f.outline {
-        Some(o) => o.intervals(col.x0, col.x1, y0, y1 + desc.max(0.0)),
+        Some(o) => {
+            let band = o.intervals(col.x0, col.x1, y0, y1);
+            let desc = desc.max(0.0);
+            if desc > 0.0 && !band.is_empty() { outline::intersect(&band, &o.intervals_within(col.x0, col.x1, y1, y1 + desc, 0.0)) } else { band }
+        }
         None => vec![(col.x0, col.x1)],
     };
     let mut cut = f.outline.is_some();
