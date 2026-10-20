@@ -2149,6 +2149,13 @@ impl<'r> Importer<'r> {
         if h.saturating_add(f) < nr {
             t.set_header_footer(h, f);
         }
+        // A cell that names no First Baseline offset (nor does its cell style) sets its first line by
+        // the cap height in InDesign: rows it sized hold inset + cap height + inset for one line, and
+        // its text sits there. The Ascent offset (a full em in fonts like Avenir) grew every row and
+        // pushed a long table's last rows out of its frame.
+        for cell in &mut t.cells {
+            cell.first_baseline = designcraft_doc::FirstBaseline::CapHeight;
+        }
         let style_name = e.get("AppliedTableStyle").map(|r| self.table_style_ref(r)).unwrap_or_else(|| designcraft_doc::BASIC_TABLE.into());
         let style = self.styles.resolve_table_style(&style_name);
         style.apply_to(&mut t, &self.styles.cell);

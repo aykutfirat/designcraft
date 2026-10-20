@@ -2432,6 +2432,46 @@ fn a_cell_style_fill_of_none_keeps_its_cells_out_of_the_alternating_fills() {
     }
 }
 
+/// A cell that names no First Baseline offset, nor does its cell style, sets its first line by
+/// the cap height, as InDesign does: its rows are sized inset + cap height + inset for a line.
+/// The Ascent offset (a full em in some fonts) grew every row and a long table's last rows came
+/// out overset, their text lost. Offsets a cell style or the cell names still apply.
+#[test]
+fn cells_without_a_first_baseline_offset_use_the_cap_height() {
+    use designcraft_doc::FirstBaseline;
+    let styles = CASCADE_STYLES.replace(
+        "</RootCellStyleGroup>",
+        r#"<CellStyle Self="CellStyle/Ascent" Name="Ascent" FirstBaselineOffset="AscentOffset"/></RootCellStyleGroup>"#,
+    );
+    let cell = |name: &str, attrs: &str| {
+        format!(
+            r#"<Cell Name="{name}" {attrs}><ParagraphStyleRange><CharacterStyleRange><Content>Hd</Content></CharacterStyleRange></ParagraphStyleRange></Cell>"#
+        )
+    };
+    let story = format!(
+        r#"<idPkg:Story xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging">
+<Story Self="s1"><ParagraphStyleRange><CharacterStyleRange><Table AppliedTableStyle="TableStyle/$ID/[No table style]" HeaderRowCount="0" BodyRowCount="3" ColumnCount="1">
+<Row Name="0" MinimumHeight="3"/><Row Name="1" MinimumHeight="3"/><Row Name="2" MinimumHeight="3"/><Column Name="0" SingleColumnWidth="120"/>
+{}{}{}
+</Table></CharacterStyleRange></ParagraphStyleRange></Story></idPkg:Story>"#,
+        cell("0:0", r#"AppliedCellStyle="CellStyle/$ID/[None]""#),
+        cell("0:1", r#"AppliedCellStyle="CellStyle/Ascent""#),
+        cell("0:2", r#"AppliedCellStyle="CellStyle/Ascent" FirstBaselineOffset="XHeight""#),
+    );
+    let document = import_idml(&fixture_with_table_styles(&styles, &story)).unwrap();
+    let again = import_idml(&export_idml(&document)).unwrap();
+    for d in [&document, &again] {
+        let sid = *d.stories.iter().find(|(_, s)| !s.tables.is_empty()).unwrap().0;
+        let table = d.stories[&sid].tables.values().next().unwrap();
+        let offsets: Vec<FirstBaseline> = (0..3).map(|r| table.cell(r, 0).unwrap().first_baseline).collect();
+        assert_eq!(offsets, [FirstBaseline::CapHeight, FirstBaseline::Ascent, FirstBaseline::XHeight]);
+        let cs = designcraft_compose::compose_story(d, sid, &Default::default());
+        let tf = cs.frames.iter().flat_map(|f| &f.tables).next().unwrap();
+        let h = |r: usize| tf.cell(r, 0).unwrap().rect.height();
+        assert!(h(0) < h(1), "a cap-height row ({}) is shorter than an ascent row ({})", h(0), h(1));
+    }
+}
+
 #[test]
 fn table_local_fill_counts_enable_inherited_disabled_pattern_colors() {
     let story =
