@@ -303,6 +303,8 @@ struct Importer<'r> {
     /// Assets read from a link path at a page and crop, so later placements of that path, page
     /// and crop reuse them unread.
     linked_assets: HashMap<(String, u32, designcraft_doc::PdfCrop), AssetId>,
+    /// Image edges traced for Detect Edges / Alpha Channel contour wraps, by asset and kind.
+    traced_edges: HashMap<(AssetId, bool), Option<PathData>>,
     ctx: ItemCtx,
     sections: Vec<Section>,
     footnote_options: designcraft_doc::FootnoteOptions,
@@ -536,6 +538,7 @@ impl<'r> Importer<'r> {
             item_ids: HashMap::new(),
             assets: BTreeMap::new(),
             linked_assets: HashMap::new(),
+            traced_edges: HashMap::new(),
             ctx: ItemCtx { threads: Vec::new() },
             sections: Vec::new(),
             footnote_options: Default::default(),
@@ -3010,7 +3013,41 @@ impl<'r> Importer<'r> {
                 }
             }
         }
+        self.trace_contours(&mut it);
         Some(it)
+    }
+
+    /// Detect Edges and Alpha Channel contour wraps (on the frame or on its placed image) follow
+    /// the image's edges, which IDML doesn't store: trace them from the image.
+    fn trace_contours(&mut self, it: &mut Item) {
+        use designcraft_doc::{ContourType, WrapMode};
+        let needs = |w: &TextWrap| w.mode == WrapMode::Contour && matches!(w.contour, ContourType::DetectEdges | ContourType::AlphaChannel);
+        let Content::Graphic(g) = &it.content else { return };
+        let (asset, size) = (g.asset, g.size);
+        for on_graphic in [false, true] {
+            let wrap = match (&mut it.content, on_graphic) {
+                (Content::Graphic(g), true) => &g.wrap,
+                (_, false) => &it.wrap,
+                _ => continue,
+            };
+            if !needs(wrap) || wrap.traced.is_some() {
+                continue;
+            }
+            let alpha_only = wrap.contour == ContourType::AlphaChannel;
+            let traced = match self.traced_edges.get(&(asset, alpha_only)) {
+                Some(t) => t.clone(),
+                None => {
+                    let t = self.assets.get(&asset).and_then(|a| traced_outline(&a.data, alpha_only, size));
+                    self.traced_edges.insert((asset, alpha_only), t.clone());
+                    t
+                }
+            };
+            match (&mut it.content, on_graphic) {
+                (Content::Graphic(g), true) => g.wrap.traced = traced,
+                (_, false) => it.wrap.traced = traced,
+                _ => {}
+            }
+        }
     }
 
     /// The swatch applied to a placed image (`FillColor`, `FillTint`): it colours a greyscale or
@@ -3686,6 +3723,47 @@ fn pdf_page_in(g: &El) -> u32 {
         .and_then(|v| v.trim().parse::<u64>().ok())
         .and_then(|n| u32::try_from(n.saturating_sub(1)).ok())
         .unwrap_or(0)
+}
+
+/// Bands an image is traced in for a contour wrap (its outline's vertical resolution).
+const TRACE_BANDS: usize = 256;
+
+/// The outline of an image's subject (see [`designcraft_images::trace_edges`]) in graphic space
+/// ((0,0)-`size`): for each run of bands holding the subject, down its left edge and back up its
+/// right edge. None if the image can't be traced or holds no subject.
+fn traced_outline(data: &[u8], alpha_only: bool, size: (f64, f64)) -> Option<PathData> {
+    let (w, h, bands) = designcraft_images::trace_edges(data, alpha_only, TRACE_BANDS)?;
+    let (sx, sy) = (size.0 / w as f64, size.1 / h as f64);
+    if !(sx.is_finite() && sy.is_finite()) || sx <= 0.0 || sy <= 0.0 {
+        return None;
+    }
+    let n = bands.len();
+    let band_y = |i: usize| (h as usize * i / n.max(1)) as f64 * sy;
+    let mut subs = Vec::new();
+    let mut i = 0;
+    while i < n {
+        if bands.get(i).copied().flatten().is_none() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < n && bands.get(i).copied().flatten().is_some() {
+            i += 1;
+        }
+        let run: Vec<(usize, (u32, u32))> = (start..i).filter_map(|k| Some((k, bands.get(k).copied().flatten()?))).collect();
+        let mut pts = Vec::with_capacity(run.len() * 4);
+        for &(k, (x0, _)) in &run {
+            pts.push(Point::new(x0 as f64 * sx, band_y(k)));
+            pts.push(Point::new(x0 as f64 * sx, band_y(k + 1)));
+        }
+        for &(k, (_, x1)) in run.iter().rev() {
+            pts.push(Point::new(x1 as f64 * sx, band_y(k + 1)));
+            pts.push(Point::new(x1 as f64 * sx, band_y(k)));
+        }
+        pts.dedup_by(|a, b| (a.x - b.x).abs() < 1e-9 && (a.y - b.y).abs() < 1e-9);
+        subs.push(SubPath::new(pts.into_iter().map(Anchor::corner).collect(), true));
+    }
+    (!subs.is_empty()).then(|| PathData::new(subs))
 }
 
 /// Anchors a custom text wrap boundary may have.

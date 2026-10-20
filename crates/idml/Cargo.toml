@@ -20,3 +20,4 @@ zip = { workspace = true }
 
 [dev-dependencies]
 designcraft-compose = { workspace = true }
+image = { workspace = true }

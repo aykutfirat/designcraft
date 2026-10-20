@@ -242,6 +242,58 @@ pub fn pixel_size(bytes: &[u8]) -> Option<(u32, u32)> {
         .or_else(|| tiff_decoder(bytes)?.dimensions().ok())
 }
 
+/// Most pixels [`trace_edges`] reads (larger rasters are not traced).
+const MAX_TRACE_PIXELS: u64 = 120_000_000;
+
+/// The horizontal extent of a raster's subject in each of `bands` horizontal bands, top to bottom:
+/// (pixel width, pixel height, per band the first and one-past-last column holding a subject pixel,
+/// or None for an empty band). With `alpha_only`, the subject is the pixels the alpha channel keeps;
+/// otherwise (Detect Edges) the pixels an alpha channel keeps, or in an opaque image the ones darker
+/// than near-white (InDesign's default threshold of 25 against a light background). None if the
+/// raster can't be decoded, is too large, or `alpha_only` is asked of an image without alpha.
+pub fn trace_edges(bytes: &[u8], alpha_only: bool, bands: usize) -> Option<(u32, u32, Vec<Option<(u32, u32)>>)> {
+    let (w, h) = pixel_size(bytes)?;
+    if w == 0 || h == 0 || (w as u64).saturating_mul(h as u64) > MAX_TRACE_PIXELS {
+        return None;
+    }
+    let img = decode_rgba(bytes)?;
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let has_alpha = img.pixels().any(|p| p.0[3] < 250);
+    if alpha_only && !has_alpha {
+        return None;
+    }
+    let subject = |p: &image::Rgba<u8>| {
+        let [r, g, b, a] = p.0;
+        if has_alpha {
+            a >= 128
+        } else {
+            let luma = (r as u32 * 299 + g as u32 * 587 + b as u32 * 114) / 1000;
+            luma < 230
+        }
+    };
+    let n = bands.clamp(1, h as usize);
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let y0 = (h as usize * i / n) as u32;
+        let y1 = ((h as usize * (i + 1) / n) as u32).max(y0 + 1).min(h);
+        let mut span: Option<(u32, u32)> = None;
+        for y in y0..y1 {
+            let first = (0..w).find(|&x| subject(img.get_pixel(x, y)));
+            let Some(first) = first else { continue };
+            let last = (first..w).rev().find(|&x| subject(img.get_pixel(x, y))).unwrap_or(first);
+            span = Some(match span {
+                Some((a, b)) => (a.min(first), b.max(last + 1)),
+                None => (first, last + 1),
+            });
+        }
+        out.push(span);
+    }
+    Some((w, h, out))
+}
+
 /// Straight (non-premultiplied) RGBA8 of a raster in display sRGB: an embedded ICC profile is
 /// applied, and CMYK goes through its own profile or the working CMYK space ([`colour`]).
 pub fn decode_rgba(bytes: &[u8]) -> Option<image::RgbaImage> {
@@ -765,5 +817,32 @@ mod tests {
         assert_eq!(mime(&bmp), "image/bmp");
         assert_eq!(pixel_size(&bmp), Some((3, 2)));
         assert_eq!(decode_rgba(&bmp).unwrap().get_pixel(1, 1).0, [0, 0, 255, 255]);
+    }
+}
+
+#[cfg(test)]
+mod trace_tests {
+    use super::trace_edges;
+
+    fn png(w: u32, h: u32, f: impl Fn(u32, u32) -> [u8; 4]) -> Vec<u8> {
+        let img = image::RgbaImage::from_fn(w, h, |x, y| image::Rgba(f(x, y)));
+        let mut out = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
+        out
+    }
+
+    #[test]
+    fn traces_the_subject_band_by_band() {
+        // A transparent image with an opaque triangle widening downwards from the top right.
+        let tri = png(40, 40, |x, y| if x + y >= 39 { [0, 0, 0, 255] } else { [255, 255, 255, 0] });
+        let (w, h, bands) = trace_edges(&tri, true, 4).unwrap();
+        assert_eq!((w, h, bands.len()), (40, 40, 4));
+        assert_eq!(bands, vec![Some((30, 40)), Some((20, 40)), Some((10, 40)), Some((0, 40))]);
+        // An opaque image has no alpha channel to follow; detected edges keep its dark pixels.
+        let opaque = png(10, 10, |x, y| if (3..7).contains(&x) && y >= 5 { [10, 10, 10, 255] } else { [255, 255, 255, 255] });
+        assert!(trace_edges(&opaque, true, 2).is_none());
+        assert_eq!(trace_edges(&opaque, false, 2).unwrap().2, vec![None, Some((3, 7))]);
+        // Not an image.
+        assert!(trace_edges(b"not an image", false, 4).is_none());
     }
 }

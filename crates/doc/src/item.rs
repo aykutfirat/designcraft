@@ -548,9 +548,9 @@ pub enum WrapSide {
 pub enum ContourType {
     /// The placed graphic's rectangle (within the frame).
     BoundingBox,
-    /// Edges detected in the image. Composition follows the frame path.
+    /// Edges detected in the image: the traced outline ([`TextWrap::traced`]), else the frame path.
     DetectEdges,
-    /// The image's alpha channel. Composition follows the frame path.
+    /// The image's alpha channel: the traced outline ([`TextWrap::traced`]), else the frame path.
     AlphaChannel,
     /// A path saved in the image. Composition follows the frame path.
     PhotoshopPath,
@@ -576,6 +576,10 @@ pub struct TextWrap {
     /// item transforms it with the path; other path edits keep it as it is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<PathData>,
+    /// The placed image's edges a Detect Edges or Alpha Channel contour follows, traced from the
+    /// image (graphic space, no offsets). Without it those contours follow the frame's path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub traced: Option<PathData>,
 }
 
 impl TextWrap {

@@ -479,7 +479,7 @@ pub fn exclusion(other: &Item, xf: Affine, inv: Affine, left_page: bool) -> Excl
     let group = other.shape == designcraft_doc::Shape::Group;
     let b =
         if group { (xf * other.xf.inverse()).transform_rect_bbox(other.bounds()) } else { other.path.transformed(xf).bounds().unwrap_or(Rect::ZERO) };
-    wrap_exclusion(&other.wrap, b, || (!group).then(|| contour_path(other, other.wrap.contour)), xf, inv, left_page)
+    wrap_exclusion(&other.wrap, b, || (!group).then(|| contour_path(other, &other.wrap)), xf, inv, left_page)
 }
 
 /// The wrap exclusion of the graphic placed in frame `it` (arguments as for [`exclusion`]): around
@@ -487,7 +487,7 @@ pub fn exclusion(other: &Item, xf: Affine, inv: Affine, left_page: bool) -> Excl
 pub fn graphic_exclusion(it: &Item, xf: Affine, inv: Affine, left_page: bool) -> Option<Exclusion> {
     let g = it.graphic()?;
     let shown = g.shown_bounds(it.inner_bounds())?;
-    Some(wrap_exclusion(&g.wrap, xf.transform_rect_bbox(shown), || Some(contour_path(it, g.wrap.contour)), xf, inv, left_page))
+    Some(wrap_exclusion(&g.wrap, xf.transform_rect_bbox(shown), || Some(contour_path(it, &g.wrap)), xf, inv, left_page))
 }
 
 /// The exclusion of `wrap` around an object with spread-space bounds `b`; `outline` gives its
@@ -526,13 +526,21 @@ fn wrap_exclusion(
     Exclusion { rect, mode: wrap.mode, side, contour, after: None }
 }
 
-/// The outline a contour wrap of `kind` around frame `it` follows, in the frame's inner space, and
+/// The outline a contour wrap `wrap` around frame `it` follows, in the frame's inner space, and
 /// for an outline taken from the placed graphic, the frame path that clips it. Bounding Box
 /// follows the part of the placed graphic the frame shows; Same As Clipping follows the graphic's
-/// clipping path when it has one; detected edges, alpha channels and image paths need the image,
-/// so they follow the frame's path (as other frames do).
-fn contour_path(it: &Item, kind: designcraft_doc::ContourType) -> (designcraft_geom::BezPath, Option<designcraft_geom::BezPath>) {
+/// clipping path when it has one; detected edges and alpha channels follow the outline traced from
+/// the image when there is one; otherwise (and for image paths) the frame's path (as other frames do).
+fn contour_path(it: &Item, wrap: &designcraft_doc::TextWrap) -> (designcraft_geom::BezPath, Option<designcraft_geom::BezPath>) {
+    let kind = wrap.contour;
     let frame = designcraft_geom::corners::apply(&it.path, &it.corners);
+    if matches!(kind, designcraft_doc::ContourType::DetectEdges | designcraft_doc::ContourType::AlphaChannel)
+        && let (Some(traced), Some(g)) = (&wrap.traced, it.graphic())
+    {
+        let mut path = traced.to_bezpath();
+        path.apply_affine(g.xf);
+        return (path, Some(frame));
+    }
     if kind == designcraft_doc::ContourType::SameAsClipping
         && let Some((path, _)) = it.graphic().and_then(|g| g.clip_region())
     {

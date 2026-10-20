@@ -21,6 +21,11 @@ fn rect_path(x0: f64, y0: f64, x1: f64, y1: f64) -> String {
 /// A page with a text frame (50, 60)–(370, 540) and a 100 pt square image frame at (160, 150)
 /// over it; the image (60 px scaled to fill the frame) and its frame carry the given wraps.
 fn wrap_doc(frame_wrap: &str, image_wrap: &str) -> Document {
+    wrap_doc_with(frame_wrap, image_wrap, &|_| None)
+}
+
+/// [`wrap_doc`] with the linked image read by `link`.
+fn wrap_doc_with(frame_wrap: &str, image_wrap: &str, link: &dyn Fn(&str) -> Option<Vec<u8>>) -> Document {
     let lorem =
         "Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. ".repeat(12);
     let designmap = format!(
@@ -47,7 +52,7 @@ fn wrap_doc(frame_wrap: &str, image_wrap: &str) -> Document {
         ("Spreads/Spread_sp1.xml", &spread),
         ("Stories/Story_s1.xml", &story),
     ]);
-    import_idml_with(&bytes, &|_| None).unwrap()
+    import_idml_with(&bytes, link).unwrap()
 }
 
 /// Each composed line as (x0, x1, baseline), rounded to 0.01 pt.
@@ -140,5 +145,36 @@ fn contour_wrap_on_a_placed_graphic_follows_its_shown_part_on_one_side() {
     assert!(!beside.is_empty());
     for l in beside {
         assert!(l.x0 >= r.x1 - 0.01, "{:?} vs {r:?}", (l.x0, l.x1));
+    }
+}
+
+/// A Detect Edges contour wrap on a placed image with a transparent left half follows the image's
+/// subject (its right half), not the frame: text beside the image runs on into the transparent
+/// part. IDML stores no detected outline; it is traced from the image on import.
+#[test]
+fn detect_edges_contour_follows_the_image_subject() {
+    let mut png = image::RgbaImage::new(60, 60);
+    for (x, _, p) in png.enumerate_pixels_mut() {
+        *p = if x >= 30 { image::Rgba([20, 20, 20, 255]) } else { image::Rgba([255, 255, 255, 0]) };
+    }
+    let mut bytes = Vec::new();
+    png.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png).unwrap();
+    let contour = |kind: &str| {
+        format!(
+            r#"<TextWrapPreference Inverse="false" ApplyToMasterPageOnly="false" TextWrapSide="BothSides" TextWrapMode="Contour"><Properties><TextWrapOffset Top="0" Left="0" Bottom="0" Right="0"/></Properties><ContourOption ContourType="{kind}" IncludeInsideEdges="false" ContourPathName="$ID/"/></TextWrapPreference>"#
+        )
+    };
+    // Left of the image: the longest line ending beside it (the frame's left edge is at 160).
+    let reach = |d: &Document| lines(d).iter().filter(|l| l.0 == 5000 && (16000..24000).contains(&l.2)).map(|l| l.1).max().unwrap_or(0);
+    for kind in ["DetectEdges", "AlphaChannel"] {
+        let traced = wrap_doc_with("", &contour(kind), &|_| Some(bytes.clone()));
+        let g = traced.spreads[0].items.iter().find_map(|i| i.graphic()).unwrap();
+        let t = g.wrap.traced.as_ref().expect("traced outline");
+        let b = t.bounds().unwrap();
+        assert!((b.x0 - 30.0).abs() < 1e-6 && (b.x1 - 60.0).abs() < 1e-6 && b.y0.abs() < 1e-6 && (b.y1 - 60.0).abs() < 1e-6, "{kind}: {b:?}");
+        assert!(reach(&traced) > 18000, "{kind}: lines run into the transparent half: {}", reach(&traced));
+        // Without the image there is nothing to trace: the frame's path, as before.
+        let untraced = wrap_doc(&contour(kind), "");
+        assert!(reach(&untraced) <= 16000, "{kind}: {}", reach(&untraced));
     }
 }

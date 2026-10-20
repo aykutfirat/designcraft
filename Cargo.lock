@@ -1098,6 +1098,7 @@ dependencies = [
  "designcraft-doc",
  "designcraft-geom",
  "designcraft-images",
+ "image",
  "log",
  "quick-xml",
  "thiserror 2.0.21",
