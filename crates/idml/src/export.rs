@@ -1630,7 +1630,9 @@ impl<'a> Ex<'a> {
         if let Some(x) = &a.list_separator {
             el.set("BulletsTextAfter", names::list_text_out(x));
         }
-        if let Some(c) = a.bullet_char.as_deref().and_then(|s| s.chars().next()) {
+        if let Some(Some(g)) = a.bullet_glyph {
+            props.push(El::new("BulletChar").attr("BulletCharacterType", "GlyphWithFont").attr("BulletCharacterValue", g.to_string()));
+        } else if let Some(c) = a.bullet_char.as_deref().and_then(|s| s.chars().next()) {
             props.push(El::new("BulletChar").attr("BulletCharacterType", "UnicodeOnly").attr("BulletCharacterValue", u32::from(c).to_string()));
         }
         if let Some(b) = a.balance_ragged {

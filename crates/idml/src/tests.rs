@@ -2715,6 +2715,9 @@ fn list_numbering_format_expression_and_bullet_import_and_round_trip() {
       <ParagraphStyle Self="ParagraphStyle/Text%3aPoint" Name="Text:Point" BulletsAndNumberingListType="BulletList" BulletsTextAfter="^&gt;">
         <Properties><BulletChar BulletCharacterType="UnicodeOnly" BulletCharacterValue="9632"/></Properties>
       </ParagraphStyle>
+      <ParagraphStyle Self="ParagraphStyle/Text%3aSquare" Name="Text:Square" BulletsAndNumberingListType="BulletList">
+        <Properties><BulletChar BulletCharacterType="GlyphWithFont" BulletCharacterValue="132"/><BulletsFont type="string">Wingdings</BulletsFont></Properties>
+      </ParagraphStyle>
     </ParagraphStyleGroup>"#,
     );
     let bytes = zip_files(&[
@@ -2736,6 +2739,10 @@ fn list_numbering_format_expression_and_bullet_import_and_round_trip() {
         assert_eq!(kanji.number_style, designcraft_doc::NumberStyle::Kanji);
         let (point, _) = d.styles.resolve_para_style("Text/Point");
         assert_eq!(point.bullet_label(), "\u{25A0}\u{2002}");
+        assert_eq!(point.bullet_glyph, None);
+        // Glyph With Font: glyph 132 of the bullet font (a square in Wingdings), not character 132.
+        let (square, _) = d.styles.resolve_para_style("Text/Square");
+        assert_eq!((square.bullet_glyph, square.bullet_font.as_str()), (Some(132), "Wingdings"));
     };
     let d = import_idml(&bytes).unwrap();
     check(&d);

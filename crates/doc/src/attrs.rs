@@ -1264,6 +1264,9 @@ attr_set! {
         /// Start At: restart the numbering at this number.
         start_at: Option<u32> = None => "deserialize_explicit_value",
         bullet_char: String = "\u{2022}".into(),
+        /// A bullet given as a glyph of the bullet font (InDesign's Glyph With Font): the glyph id,
+        /// drawn instead of `bullet_char` when the bullet font has it.
+        bullet_glyph: Option<u32> = None => "deserialize_explicit_value",
         number_style: NumberStyle = NumberStyle::Arabic,
         /// A numbered paragraph's label: `^#` is the number, other metacharacters expand as in
         /// [`expand_list_text`].
@@ -1410,7 +1413,12 @@ impl ParaProps {
 
     /// The label of a bulleted paragraph.
     pub fn bullet_label(&self) -> String {
-        let mut s: String = self.bullet_char.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+        self.bullet_label_with(&self.bullet_char)
+    }
+
+    /// The label of a bulleted paragraph with `bullet` as its bullet.
+    pub fn bullet_label_with(&self, bullet: &str) -> String {
+        let mut s: String = bullet.chars().filter(|c| *c != '\n' && *c != '\r').collect();
         s.push_str(&expand_list_text(&self.list_separator, ""));
         s
     }

@@ -344,6 +344,27 @@ impl FontFace {
         self.skrifa().and_then(|f| f.charmap().map(c)).map(|g| g.to_u32()).unwrap_or(0)
     }
 
+    /// A character the font maps to glyph `gid` (the lowest one, preferring one outside the
+    /// private use area), or None if no character reaches it.
+    pub fn char_for_glyph(&self, gid: u32) -> Option<char> {
+        let f = self.skrifa()?;
+        let mut best: Option<char> = None;
+        for (cp, g) in f.charmap().mappings() {
+            if g.to_u32() != gid {
+                continue;
+            }
+            let Some(c) = char::from_u32(cp) else { continue };
+            let pua = |c: char| ('\u{E000}'..='\u{F8FF}').contains(&c);
+            best = match best {
+                Some(b) if pua(b) && !pua(c) => Some(c),
+                Some(b) if pua(b) == pua(c) && c < b => Some(c),
+                Some(b) => Some(b),
+                None => Some(c),
+            };
+        }
+        best
+    }
+
     /// GDEF identifies marks even when shaping merges their source cluster with a base.
     pub fn glyph_is_mark(&self, gid: u32) -> bool {
         use skrifa::raw::TableProvider;

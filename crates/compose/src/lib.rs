@@ -1163,7 +1163,10 @@ fn compose_with_db(doc: &Document, story: &Story, frames: &[FrameSpec], opts: &C
                 list_counter.advance(&pp);
                 Some(pp.number_label_in(&list_counter))
             }
-            designcraft_doc::ListType::Bullets => Some(pp.bullet_label()),
+            designcraft_doc::ListType::Bullets => Some(match pp.bullet_glyph.and_then(|gid| bullet_glyph_char(doc, db, &pp, &base_chars, gid)) {
+                Some(c) => pp.bullet_label_with(&c.to_string()),
+                None => pp.bullet_label(),
+            }),
             designcraft_doc::ListType::None => {
                 list_counter = ListCounter::default();
                 None
@@ -3910,6 +3913,18 @@ fn label_chars(doc: &Document, pp: &ParaProps, base: &designcraft_doc::CharProps
         }
     }
     cp
+}
+
+/// The character the bullet font maps to glyph `gid` of a bullet given as a glyph (InDesign's
+/// Glyph With Font), so the label is shaped to that glyph. None when the bullet font isn't there
+/// (another font's glyph of that number would be some other shape) or no character reaches it.
+fn bullet_glyph_char(doc: &Document, db: &ScopedFonts<'_>, pp: &ParaProps, base: &designcraft_doc::CharProps, gid: u32) -> Option<char> {
+    let cp = label_chars(doc, pp, base);
+    let face = db.face(&cp.font_family, &cp.font_style);
+    if !face.family.eq_ignore_ascii_case(&cp.font_family) {
+        return None;
+    }
+    face.char_for_glyph(gid)
 }
 
 /// List alignment on a paragraph's first line: the label's first `n` glyphs (its text before the

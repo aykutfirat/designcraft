@@ -1858,10 +1858,18 @@ impl<'r> Importer<'r> {
         a.number_expression = e.prop("NumberingExpression");
         a.list_separator = e.prop("BulletsTextAfter");
         if let Some(b) = e.prop_el("BulletChar") {
-            // A glyph of a named font (`GlyphWithFont`) has no character to map to.
-            let unicode = matches!(b.get("BulletCharacterType"), Some("UnicodeOnly" | "UnicodeWithFont"));
-            if let Some(c) = b.get("BulletCharacterValue").and_then(|v| v.trim().parse::<u32>().ok()).and_then(char::from_u32).filter(|_| unicode) {
-                a.bullet_char = Some(c.to_string());
+            // A glyph of a named font (`GlyphWithFont`): its value is a glyph id in the bullet font,
+            // drawn as the character that font maps to it.
+            let value = b.get("BulletCharacterValue").and_then(|v| v.trim().parse::<u32>().ok());
+            match b.get("BulletCharacterType") {
+                Some("UnicodeOnly" | "UnicodeWithFont") => {
+                    if let Some(c) = value.and_then(char::from_u32) {
+                        a.bullet_char = Some(c.to_string());
+                    }
+                    a.bullet_glyph = Some(None);
+                }
+                Some("GlyphWithFont") => a.bullet_glyph = Some(value),
+                _ => {}
             }
         }
         a.balance_ragged = e.prop("BalanceRaggedLines").map(|v| v.trim() != "NoBalancing" && v.trim() != "false");

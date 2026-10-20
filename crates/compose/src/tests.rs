@@ -3163,6 +3163,29 @@ fn a_visible_frame_stroke_insets_the_text() {
     }
 }
 
+/// A bullet given as a glyph of the bullet font (IDML Glyph With Font) is drawn as that glyph:
+/// the label is the character the font maps to it. Without the bullet font (another font's glyph
+/// of that number would be some other shape) the bullet character is drawn.
+#[test]
+fn a_bullet_given_as_a_glyph_of_its_font_draws_that_glyph() {
+    use designcraft_doc::ListType;
+    let face = designcraft_fonts::FontDb::global().face("Source Sans 3", "Regular");
+    let gid = face.glyph_for('\u{25A0}');
+    assert_ne!(gid, 0, "the test font has a square");
+    let label_gid = |font: &str| {
+        let para =
+            ParaAttrs { list_type: Some(ListType::Bullets), bullet_glyph: Some(Some(gid)), bullet_font: Some(font.into()), ..Default::default() };
+        let (d, sid, _) = doc_with("Item", Rect::new(36.0, 36.0, 300.0, 300.0), para);
+        let cs = compose_story(&d, sid, &ComposeOptions::default());
+        let g = cs.frames[0].lines[0].glyphs[0].clone();
+        (g.gid, g.face.get().family.clone(), g.generated_text)
+    };
+    let (g, family, text) = label_gid("Source Sans 3");
+    assert_eq!((g, family.as_str(), text.as_deref()), (gid, "Source Sans 3", Some("\u{25A0}")));
+    let (_, _, text) = label_gid("No Such Bullet Font");
+    assert_eq!(text.as_deref(), Some("\u{2022}"), "the bullet character, without the bullet font");
+}
+
 #[test]
 fn list_labels_do_not_raise_the_ascent_first_baseline() {
     use designcraft_doc::{CharAttrs, ListType};
