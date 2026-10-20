@@ -3198,7 +3198,7 @@ fn cap_height_and_x_height_first_baselines_use_the_fonts_cap_and_x_heights() {
     // The minimum offset still wins when it is larger.
     assert!(close(at(FirstBaseline::CapHeight, 12.0), top + 12.0));
     assert!(close(at(FirstBaseline::XHeight, 5.0), top + 6.0));
-    // Vertical scale and a raised baseline count, as for the ascent.
+    // Vertical scale counts, as for the ascent; a raised baseline only moves the drawn glyphs.
     let (mut d, sid, fid) = doc_with("Hxg Hxg", Rect::new(36.0, 36.0, 300.0, 300.0), ParaAttrs::default());
     let st = d.story_mut(sid).unwrap();
     st.format_chars(0..7, |f| {
@@ -3211,9 +3211,40 @@ fn cap_height_and_x_height_first_baselines_use_the_fonts_cap_and_x_heights() {
     tf.options.inset = [4.0, 0.0, 0.0, 0.0];
     tf.options.first_baseline = FirstBaseline::CapHeight;
     let first = |d: &Document| compose_story(d, sid, &ComposeOptions::default()).frames[0].lines[0].baseline;
-    assert!(close(first(&d), top + 15.0 + 1.0), "{}", first(&d));
+    assert!(close(first(&d), top + 15.0), "{}", first(&d));
     d.item_mut(fid).unwrap().text_frame_mut().unwrap().options.first_baseline = FirstBaseline::XHeight;
-    assert!(close(first(&d), top + 9.0 + 1.0), "{}", first(&d));
+    assert!(close(first(&d), top + 9.0), "{}", first(&d));
+}
+
+/// A frame just tall enough for its line's cap height (or typographic ascender) holds that line
+/// when the line's text is raised by a baseline shift: the shift moves the drawn glyphs up and
+/// leaves the first baseline where the unshifted text puts it (a cover title InDesign fitted to
+/// its text, which came out overset with nothing drawn).
+#[test]
+fn a_baseline_shift_does_not_push_the_first_line_out_of_a_fitted_frame() {
+    use designcraft_doc::FirstBaseline;
+    let db = designcraft_fonts::FontDb::global();
+    db.add_font(test_font("CapXHeight 01", Some(&[(CAP_HEIGHT, 500), (X_HEIGHT, 300)])));
+    db.add_font(typo_test_font("TypoAscent 07", Some(700)));
+    // 20 pt: cap height 10 pt, typographic ascender 14 pt; frames 0.005 pt taller than that.
+    for (family, kind, offset) in [("CapXHeight 01", FirstBaseline::CapHeight, 10.0), ("TypoAscent 07", FirstBaseline::Ascent, 14.0)] {
+        let (mut d, sid, fid) = doc_with("Title", Rect::new(36.0, 36.0, 300.0, 36.0 + offset + 0.005), ParaAttrs::default());
+        d.story_mut(sid).unwrap().format_chars(0..5, |f| {
+            f.over.font_family = Some(family.into());
+            f.over.font_style = Some("Regular".into());
+            f.over.size = Some(20.0);
+            f.over.baseline_shift = Some(3.0);
+        });
+        let tf = d.item_mut(fid).unwrap().text_frame_mut().unwrap();
+        tf.options.inset = [0.0; 4];
+        tf.options.first_baseline = kind;
+        let cs = compose_story(&d, sid, &ComposeOptions::default());
+        assert!(!cs.is_overset(), "{family}: the raised line fits its frame");
+        let line = &cs.frames[0].lines[0];
+        assert!((line.baseline - (36.0 + offset)).abs() < 0.01, "{family}: {}", line.baseline);
+        assert_eq!(line.glyphs.len(), 5, "{family}");
+        assert!(line.glyphs.iter().all(|g| (g.y + 3.0).abs() < 0.01), "{family}: the glyphs are drawn 3 pt up");
+    }
 }
 
 #[test]

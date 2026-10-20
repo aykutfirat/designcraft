@@ -89,3 +89,56 @@ fn right_to_left_parent_pages_follow_the_document_page_side() {
     let again = import_idml(&export_idml(&d)).unwrap();
     assert_parent_items_follow_page_sides(&again);
 }
+
+/// Bound left to right: a parent spread's left page lies left of the spine (x < 0) and its right
+/// page right of it. Page 1 is a one-page spread right of the spine (BindingLocation 0), then 2–3.
+fn left_to_right_fixture() -> Vec<u8> {
+    let page = |id: &str, x: f64, master: bool| {
+        let applied = if master { String::new() } else { r#" AppliedMaster="m1""#.to_string() };
+        format!(r#"<Page Self="{id}"{applied} GeometricBounds="0 0 600 400" ItemTransform="1 0 0 1 {x} -300"/>"#)
+    };
+    let master = format!(
+        r#"<idPkg:MasterSpread {NS}><MasterSpread Self="m1" Name="A-Parent" NamePrefix="A" BaseName="Parent" PageCount="2" ItemTransform="1 0 0 1 0 0">{}{}{}{}</MasterSpread></idPkg:MasterSpread>"#,
+        page("mp1", -400.0, true),
+        page("mp2", 0.0, true),
+        rect_item("left", -350.0, -300.0),
+        rect_item("right", 50.0, 150.0),
+    );
+    let spread = |id: &str, binding: u32, pages: &[(&str, f64)]| {
+        let ps: String = pages.iter().map(|(p, x)| page(p, *x, false)).collect();
+        format!(
+            r#"<idPkg:Spread {NS}><Spread Self="{id}" PageCount="{}" BindingLocation="{binding}" ItemTransform="1 0 0 1 0 0">{ps}</Spread></idPkg:Spread>"#,
+            pages.len()
+        )
+    };
+    let map = format!(
+        r#"<Document {NS} Self="d"><idPkg:Preferences src="Resources/Preferences.xml"/><Layer Self="L1" Name="Layer 1"/><idPkg:MasterSpread src="MasterSpreads/m1.xml"/><idPkg:Spread src="Spreads/sp0.xml"/><idPkg:Spread src="Spreads/sp1.xml"/></Document>"#
+    );
+    let prefs = format!(r#"<idPkg:Preferences {NS}><DocumentPreference PageWidth="400" PageHeight="600" FacingPages="true"/></idPkg:Preferences>"#);
+    zip_files(&[
+        ("designmap.xml", &map),
+        ("Resources/Preferences.xml", &prefs),
+        ("MasterSpreads/m1.xml", &master),
+        ("Spreads/sp0.xml", &spread("sp0", 0, &[("p1", 0.0)])),
+        ("Spreads/sp1.xml", &spread("sp1", 1, &[("p2", -400.0), ("p3", 0.0)])),
+    ])
+}
+
+/// A recto page, alone on its spread or not, shows the two-page parent's right page and a verso
+/// page its left page, each item placed on the document page.
+#[test]
+fn recto_pages_show_the_right_parent_page_and_verso_pages_the_left() {
+    let d = import_idml(&left_to_right_fixture()).unwrap();
+    assert!(!d.settings.right_to_left_binding);
+    let sides: Vec<PageSide> = d.parents[0].pages.iter().map(|p| p.side).collect();
+    assert_eq!(sides, vec![Left, Right]);
+    for (abs, side, width) in [(0, Right, 100.0), (1, Left, 50.0), (2, Right, 100.0)] {
+        let page = d.page(abs).unwrap();
+        assert_eq!(page.side, side, "page {}", abs + 1);
+        let shown = shown_parent_items(&d, abs);
+        assert_eq!(shown.len(), 1, "page {}", abs + 1);
+        let (w, b) = shown[0];
+        assert!((w - width).abs() < 1e-6, "page {} shows the {width} pt item, not {w}", abs + 1);
+        assert!(b.x0 >= page.x - 1e-6 && b.x1 <= page.x + page.width + 1e-6, "page {}: {b:?} lies on the page", abs + 1);
+    }
+}

@@ -2947,15 +2947,18 @@ fn line_metrics(
         let shift = g.shift + align;
         let up = shift.max(0.0);
         asc = asc.max(g.ascent + up);
+        // The first baseline offsets measure the text at its unshifted baseline: a baseline shift
+        // moves only the drawn glyphs (InDesign sets a frame fitted to a raised line's ascent or
+        // cap height with that line in it, not overset).
+        let raised = align.max(0.0);
         // A list's bullet or number doesn't raise the Ascent offset: only the line's own text does.
         if !g.list_label {
             own_text = true;
-            tops.typo_ascent = tops.typo_ascent.max(g.typo_ascent + up);
-            // The em box sits at the unshifted baseline: a baseline shift moves only the drawn glyphs.
-            tops.em = tops.em.max(em_box_top(&g.face, g.size) + align.max(0.0));
+            tops.typo_ascent = tops.typo_ascent.max(g.typo_ascent + raised);
+            tops.em = tops.em.max(em_box_top(&g.face, g.size) + raised);
         }
-        tops.cap = tops.cap.max(g.cap + up);
-        tops.xh = tops.xh.max(g.xh + up);
+        tops.cap = tops.cap.max(g.cap + raised);
+        tops.xh = tops.xh.max(g.xh + raised);
         desc = desc.max(g.descent - shift.min(0.0));
         lead = lead.max(g.leading);
     }
