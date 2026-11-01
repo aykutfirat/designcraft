@@ -14,7 +14,8 @@
 //!   edit (see [`crate::embed_core::changes`]): what it changed, by source id, from the document as opened;
 //! - `{type: "designcraft:asset", sourceId, name, mime, bytes: Uint8Array}` before an edit that put another
 //!   picture in a template frame (File › Place): the picture itself, for the parent to keep;
-//! - `{type: "designcraft:selection", items: [{sourceId, kind, name}]}` when the selection changes;
+//! - `{type: "designcraft:selection", items: [{sourceId, kind, name}], text: {story, paragraph} | null}` when the
+//!   selection or the text caret's paragraph changes;
 //! - `{type: "designcraft:applied", results: [...]}`, and `{type: "designcraft:error", message}`.
 
 use std::cell::RefCell;
@@ -43,7 +44,7 @@ pub(crate) struct Embed {
     base: Snapshot,
     last: Snapshot,
     journal: usize,
-    selected: Vec<designcraft_doc::ItemId>,
+    selected: (Vec<designcraft_doc::ItemId>, Option<(u64, usize)>),
 }
 
 fn parent() -> Option<web_sys::Window> {
@@ -136,7 +137,7 @@ pub(crate) fn listen(ctx: egui::Context) -> Result<Embed, wasm_bindgen::JsValue>
     window.add_event_listener_with_callback("message", cb.as_ref().unchecked_ref())?;
     cb.forget();
     post(&json!({"type": "designcraft:ready"}));
-    Ok(Embed { queue, doc: None, base: Snapshot::default(), last: Snapshot::default(), journal: 0, selected: Vec::new() })
+    Ok(Embed { queue, doc: None, base: Snapshot::default(), last: Snapshot::default(), journal: 0, selected: (Vec::new(), None) })
 }
 
 impl Embed {
@@ -181,14 +182,21 @@ impl Embed {
         self.tell_selection(app);
     }
 
-    /// Tells the parent what is selected, by source id, when it changes.
+    /// Tells the parent what is selected, by source id, when it changes: the objects, and the text caret's
+    /// story and paragraph (where a field the parent inserts with `text.insert` goes).
     fn tell_selection(&mut self, app: &DesignApp) {
         let Ok(st) = app.session.doc() else { return };
-        if st.selection.items == self.selected {
+        let caret = st.selection.text.filter(|t| t.cell.is_none()).map(|t| (t.story.0, t.focus));
+        let now = (st.selection.items.clone(), caret);
+        if now == self.selected {
             return;
         }
-        self.selected = st.selection.items.clone();
-        post(&json!({"type": "designcraft:selection", "items": selection(&st.doc, &self.selected)}));
+        self.selected = now;
+        let text = caret.and_then(|(sid, at)| {
+            let story = st.doc.story(designcraft_doc::StoryId(sid))?;
+            (!story.source_id.is_empty()).then(|| json!({"story": story.source_id, "paragraph": story.para_at(at)}))
+        });
+        post(&json!({"type": "designcraft:selection", "items": selection(&st.doc, &self.selected.0), "text": text}));
     }
 
     fn reset(&mut self, app: &DesignApp) {

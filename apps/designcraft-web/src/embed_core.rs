@@ -342,7 +342,8 @@ pub(crate) fn changes(base: &Snapshot, last: &Snapshot, now: &Snapshot, added: u
         }
         if l.spacing != n.spacing && b.spacing.len() == n.spacing.len() {
             for (i, (bs, ns)) in b.spacing.iter().zip(&n.spacing).enumerate() {
-                if l.spacing.get(i) != Some(ns) {
+                // Only a paragraph this edit kept in place (a paragraph removed and one added shift the rest).
+                if l.spacing.get(i) != Some(ns) && l.paragraphs.get(i) == n.paragraphs.get(i) {
                     out.push(json!({"kind": "spacing", "story": id, "paragraph": i, "text": b.paragraphs.get(i),
                         "from": spacing_json(bs), "to": spacing_json(ns), "frames": frames_of(now, id)}));
                 }
@@ -626,6 +627,32 @@ mod tests {
         let pl: Vec<f64> = pic[0]["place"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
         // The 2:1 picture shown whole in the 3:2 frame: as wide as it, less tall.
         assert!((pl[2] - 1.0).abs() < 1e-3 && pl[3] < 1.0, "fits the frame: {pl:?}");
+    }
+
+    #[test]
+    fn a_paragraph_added_or_removed_is_reported_against_the_paragraphs_as_opened() {
+        let s = session();
+        let base = snapshot(&s.doc().unwrap().doc);
+        let mut d = (*s.doc().unwrap().doc).clone();
+        let sid = *d.stories.keys().next().unwrap();
+        let st = d.story_mut(sid).unwrap();
+        let end = st.text.find('\n').unwrap();
+        st.insert(end, "\nA new paragraph.");
+        let added = snapshot(&d);
+        let c = changes(&base, &base, &added, 0);
+        assert_eq!(c.len(), 1, "{c:?}");
+        assert_eq!(c[0]["paragraph"], 1);
+        assert_eq!(c[0]["before"], json!([]));
+        assert_eq!(c[0]["after"], json!(["A new paragraph."]));
+        // The first paragraph removed: what is gone, from where.
+        let mut d = (*s.doc().unwrap().doc).clone();
+        let st = d.story_mut(sid).unwrap();
+        let end = st.text.find('\n').unwrap();
+        st.delete(0..end + 1);
+        let c = changes(&base, &base, &snapshot(&d), 0);
+        assert_eq!(c[0]["paragraph"], 0);
+        assert_eq!(c[0]["before"], json!(["Your plan pays 80% after the deductible."]));
+        assert_eq!(c[0]["after"], json!([]));
     }
 
     #[test]
