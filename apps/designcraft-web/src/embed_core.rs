@@ -179,16 +179,24 @@ pub(crate) fn changes(base: &Snapshot, last: &Snapshot, now: &Snapshot, added: u
     for (id, n) in &now.stories {
         let (Some(l), Some(b)) = (last.stories.get(id), base.stories.get(id)) else { continue };
         if l.paragraphs != n.paragraphs {
-            // Reported against the document as opened: the paragraphs that differ from it now.
-            let (start, b_end, n_end) = changed_block(&b.paragraphs, &n.paragraphs).unwrap_or((0, 0, 0));
-            let before = b.paragraphs.get(start..b_end).unwrap_or_default();
-            let after = n.paragraphs.get(start..n_end).unwrap_or_default();
+            // The paragraphs this edit touched, reported as the document opened had them and as they are now. With
+            // as many paragraphs as when opened, that is the touched ones by index (equal again: an undone edit);
+            // else the block that differs from the document as opened.
+            let (start, before, after) = match changed_block(&l.paragraphs, &n.paragraphs) {
+                Some((start, l_end, n_end)) if b.paragraphs.len() == n.paragraphs.len() && l_end == n_end => {
+                    (start, b.paragraphs.get(start..n_end).unwrap_or_default(), n.paragraphs.get(start..n_end).unwrap_or_default())
+                }
+                _ => {
+                    let (start, b_end, n_end) = changed_block(&b.paragraphs, &n.paragraphs).unwrap_or((0, 0, 0));
+                    (start, b.paragraphs.get(start..b_end).unwrap_or_default(), n.paragraphs.get(start..n_end).unwrap_or_default())
+                }
+            };
             let range = match (before, after) {
                 ([x], [y]) => Some(changed_chars(x, y)),
                 _ => None,
             };
             out.push(json!({"kind": "text", "story": id, "paragraph": start, "before": before, "after": after, "range": range,
-                "frames": frames_of(now, id)}));
+                "reverted": before == after, "frames": frames_of(now, id)}));
         }
         if l.spacing != n.spacing && b.spacing.len() == n.spacing.len() {
             for (i, (bs, ns)) in b.spacing.iter().zip(&n.spacing).enumerate() {
@@ -383,6 +391,11 @@ mod tests {
         assert_eq!(c[0]["after"], json!(["Call us us or write to any time."]));
         assert_eq!(c[0]["range"], json!([8, 8, 23]));
         assert_eq!(c[0]["frames"], json!(["tCopy"]));
+        assert_eq!(c[0]["reverted"], false);
+        // Undone: the same paragraph, as it was.
+        let c = changes(&base, &now, &base, 0);
+        assert_eq!(c[0]["before"], c[0]["after"]);
+        assert_eq!(c[0]["reverted"], true);
         let _ = &mut s;
     }
 
