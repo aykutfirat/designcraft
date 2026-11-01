@@ -145,9 +145,82 @@ struct Ex<'a> {
     /// Index topic path → first serialized sort key; See / See also cross-references.
     index_topics: BTreeMap<Vec<String>, String>,
     index_xrefs: Vec<(Vec<String>, &'static str, String)>,
+    /// Items and stories written under the `Self` id of the IDML they came from (see [`kept_source_ids`]).
+    item_self: HashMap<u64, String>,
+    story_self: HashMap<u64, String>,
+    /// Every `Self` kept that way, so a fresh id never repeats one.
+    kept: HashSet<String>,
+}
+
+/// Which items and stories keep the `Self` id they were imported with: each id is kept once (a copy of an
+/// item keeps its original's id only in the original) and never when it would equal an id this export
+/// writes for another object, so a document re-exported keeps its frames' and stories' identity and stays
+/// valid. Returns (items, stories).
+fn kept_source_ids(d: &Document) -> (HashMap<u64, String>, HashMap<u64, String>) {
+    fn walk<'b>(items: &'b [std::sync::Arc<designcraft_doc::Item>], out: &mut Vec<&'b designcraft_doc::Item>, depth: usize) {
+        if depth > 64 {
+            return;
+        }
+        for it in items {
+            out.push(it);
+            if let designcraft_doc::Content::Group { items } = &it.content {
+                walk(items, out, depth + 1);
+            }
+        }
+    }
+    let mut all = Vec::new();
+    for sp in d.parents.iter().chain(d.spreads.iter()) {
+        walk(&sp.items, &mut all, 0);
+    }
+    // Ids written with `uid` whatever happens: layers, spreads, pages, tables.
+    let mut fixed: HashSet<String> = d.layers.iter().map(|l| uid(l.id.0)).collect();
+    for sp in d.parents.iter().chain(d.spreads.iter()) {
+        fixed.insert(uid(sp.id.0));
+        fixed.extend(sp.pages.iter().map(|p| uid(p.id.0)));
+    }
+    for st in d.stories.values() {
+        fixed.extend(st.tables.values().map(|t| uid(t.id)));
+    }
+    let mut seen = HashSet::new();
+    let mut items: HashMap<u64, String> = HashMap::new();
+    for it in &all {
+        if !it.source_id.is_empty() && seen.insert(it.source_id.clone()) {
+            items.insert(it.id.0, it.source_id.clone());
+        }
+    }
+    let mut stories: HashMap<u64, String> = HashMap::new();
+    for st in d.stories.values() {
+        if !st.source_id.is_empty() && seen.insert(st.source_id.clone()) {
+            stories.insert(st.id.0, st.source_id.clone());
+        }
+    }
+    // An item or story not kept is written as `uid(id)`; a kept id equal to one of those gives way, which
+    // may free another, so repeat until nothing changes (each round removes one at least).
+    for _ in 0..=(items.len() + stories.len()) {
+        let mut written = fixed.clone();
+        written.extend(all.iter().filter(|it| !items.contains_key(&it.id.0)).map(|it| uid(it.id.0)));
+        written.extend(d.stories.keys().filter(|k| !stories.contains_key(&k.0)).map(|k| uid(k.0)));
+        let before = items.len() + stories.len();
+        items.retain(|_, v| !written.contains(v));
+        stories.retain(|_, v| !written.contains(v));
+        if items.len() + stories.len() == before {
+            break;
+        }
+    }
+    (items, stories)
 }
 
 impl<'a> Ex<'a> {
+    /// The `Self` an item is written under.
+    fn item_ref(&self, id: u64) -> String {
+        self.item_self.get(&id).cloned().unwrap_or_else(|| uid(id))
+    }
+
+    /// The `Self` a story is written under.
+    fn story_ref(&self, id: u64) -> String {
+        self.story_self.get(&id).cloned().unwrap_or_else(|| uid(id))
+    }
+
     fn new(d: &'a Document, opts: &'a ExportOptions) -> Self {
         let mut ex = Ex {
             d,
@@ -159,7 +232,14 @@ impl<'a> Ex<'a> {
             xref_sources: Vec::new(),
             index_topics: BTreeMap::new(),
             index_xrefs: Vec::new(),
+            item_self: HashMap::new(),
+            story_self: HashMap::new(),
+            kept: HashSet::new(),
         };
+        let (items, stories) = kept_source_ids(d);
+        ex.kept = items.values().chain(stories.values()).cloned().collect();
+        ex.item_self = items;
+        ex.story_self = stories;
         ex.assign_swatch_ids();
         for s in d.stories.values() {
             for (i, f) in s.frames.iter().enumerate() {
@@ -173,6 +253,9 @@ impl<'a> Ex<'a> {
 
     fn fresh(&mut self) -> String {
         self.next += 1;
+        while self.kept.contains(&uid(self.next)) {
+            self.next += 1;
+        }
         uid(self.next)
     }
 
@@ -214,7 +297,7 @@ impl<'a> Ex<'a> {
         // Stories first (they register fonts).
         let mut story_parts = Vec::new();
         for s in d.stories.values() {
-            let name = format!("Stories/Story_{}.xml", uid(s.id.0));
+            let name = format!("Stories/Story_{}.xml", self.story_ref(s.id.0));
             let el = self.story_el(s);
             story_parts.push((name, document(&pkg_root("Story").child(el))));
         }
@@ -253,7 +336,7 @@ impl<'a> Ex<'a> {
 
     fn designmap(&mut self, masters: &[(String, Vec<u8>)], spreads: &[(String, Vec<u8>)], stories: &[(String, Vec<u8>)]) -> Vec<u8> {
         let d = self.d;
-        let story_list: Vec<String> = d.stories.keys().map(|k| uid(k.0)).collect();
+        let story_list: Vec<String> = d.stories.keys().map(|k| self.story_ref(k.0)).collect();
         let mut root = El::new("Document")
             .attr("xmlns:idPkg", PKG_NS)
             .attr("DOMVersion", DOM_VERSION)
@@ -1884,9 +1967,9 @@ impl<'a> Ex<'a> {
             (_, Shape::GraphicLine) => "GraphicLine",
             _ => "Rectangle",
         };
-        let mut el = El::new(tag).attr("Self", uid(it.id.0));
+        let mut el = El::new(tag).attr("Self", self.item_ref(it.id.0));
         if let Some(o) = it.overrides {
-            el.set("OverriddenPageItem", uid(o.0));
+            el.set("OverriddenPageItem", self.item_ref(o.0));
         }
         if let Content::Text(t) = &it.content
             && let Some(pt) = &t.options.path
@@ -1895,8 +1978,8 @@ impl<'a> Ex<'a> {
             let len = designcraft_geom::warp::PathWarp::new(&it.path.to_bezpath(), false).length();
             el.push(
                 El::new("TextPath")
-                    .attr("Self", format!("{}tp", uid(it.id.0)))
-                    .attr("ParentStory", uid(t.story.0))
+                    .attr("Self", format!("{}tp", self.item_ref(it.id.0)))
+                    .attr("ParentStory", self.story_ref(t.story.0))
                     .attr("PreviousTextFrame", "n")
                     .attr("NextTextFrame", "n")
                     .attr("PathEffect", "RainbowPathEffect")
@@ -1908,9 +1991,9 @@ impl<'a> Ex<'a> {
             );
         } else if let Content::Text(t) = &it.content {
             let (prev, next) = self.threads.get(&it.id.0).copied().unwrap_or((None, None));
-            el.set("ParentStory", uid(t.story.0));
-            el.set("PreviousTextFrame", prev.map(uid).unwrap_or_else(|| "n".into()));
-            el.set("NextTextFrame", next.map(uid).unwrap_or_else(|| "n".into()));
+            el.set("ParentStory", self.story_ref(t.story.0));
+            el.set("PreviousTextFrame", prev.map(|p| self.item_ref(p)).unwrap_or_else(|| "n".into()));
+            el.set("NextTextFrame", next.map(|n| self.item_ref(n)).unwrap_or_else(|| "n".into()));
         }
         if tag != "Group" {
             el.set(
@@ -1997,7 +2080,7 @@ impl<'a> Ex<'a> {
                 } else {
                     g.set("Angle", num(gf.angle));
                 }
-                let id = uid(it.id.0);
+                let id = self.item_ref(it.id.0);
                 for (i, (opacity, location)) in [(gf.start, 0.0), (gf.end, 100.0)].into_iter().enumerate() {
                     let mut s = El::new("OpacityGradientStop")
                         .attr("Self", format!("{id}TransparencySetting1GradientFeatherSetting1OpacityGradientStop{i}"))
@@ -2281,7 +2364,7 @@ impl<'a> Ex<'a> {
     fn story_el(&mut self, s: &Story) -> El {
         let toc = self.d.toc.as_ref().is_some_and(|t| t.story == s.id);
         let mut el = El::new("Story")
-            .attr("Self", uid(s.id.0))
+            .attr("Self", self.story_ref(s.id.0))
             .attr("AppliedTOCStyle", if toc { TOC_STYLE_ID } else { "n" })
             .attr("TrackChanges", "false")
             .attr("StoryTitle", "$ID/");

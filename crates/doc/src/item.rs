@@ -1356,6 +1356,10 @@ pub struct Item {
     /// Script Label (for scripts and agents).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub label: String,
+    /// The item's `Self` id in the IDML it was imported from, kept so an export writes it back
+    /// and an outside tool can find the same frame again in the next build of that file.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source_id: String,
     /// Alternative text (Object Export Options) for tagged PDF and EPUB.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub alt_text: String,
@@ -1430,6 +1434,7 @@ impl Item {
             content: Content::Unassigned,
             overrides: None,
             label: String::new(),
+            source_id: String::new(),
             alt_text: String::new(),
             xml_tag: String::new(),
             button: None,
