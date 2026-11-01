@@ -76,7 +76,18 @@ pub fn start() {
                     if has_query_flag(&query(), "sample") {
                         let _ = app.run("file.newSample", serde_json::json!({}));
                     }
-                    Ok(Box::new(WebShell { app, inbox, graphics: creator_graphics }))
+                    let embed = if has_query_flag(&query(), "embed") {
+                        match crate::embed::listen(cc.egui_ctx.clone()) {
+                            Ok(e) => Some(e),
+                            Err(e) => {
+                                log::error!("embed mode couldn't listen for its parent: {e:?}");
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    Ok(Box::new(WebShell { app, inbox, graphics: creator_graphics, embed }))
                 }),
             )
             .await;
@@ -345,6 +356,8 @@ struct WebShell {
     app: DesignApp,
     inbox: Inbox,
     graphics: GraphicsState,
+    /// Embed mode (`?embed=1`): the parent page's document and edits (see [`crate::embed`]).
+    embed: Option<crate::embed::Embed>,
 }
 
 impl eframe::App for WebShell {
@@ -368,6 +381,9 @@ impl eframe::App for WebShell {
                 });
             }
             self.app.logic(ctx);
+            if let Some(embed) = &mut self.embed {
+                embed.tick(&mut self.app);
+            }
         });
     }
 

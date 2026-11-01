@@ -1242,7 +1242,9 @@ dependencies = [
 name = "designcraft-web"
 version = "0.8.0"
 dependencies = [
+ "designcraft-doc",
  "designcraft-engine",
+ "designcraft-fonts",
  "designcraft-format",
  "designcraft-ui-egui",
  "eframe",
@@ -1255,6 +1257,7 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+ "zip",
 ]
 
 [[package]]

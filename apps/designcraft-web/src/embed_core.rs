@@ -1,0 +1,402 @@
+//! Embed mode's document side, free of the browser: what a committed edit changed, told by the ids
+//! the document was imported with (an IDML `Self`, kept as `source_id`), and commands from the
+//! parent page that name objects by those ids.
+//!
+//! A tool that builds the same IDML again from its template (the Studio's guide pipeline) keeps each
+//! edit by the template's frame or story id, so the edit finds its frame again in the next build.
+//! Every change is reported as where the target was when the document was opened (`from`) and
+//! where it is now, so several drags, an undo or a redo leave the parent with the net edit.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use designcraft_doc::{Content, Document, Item};
+use serde_json::{Value, json};
+
+/// A frame as the parent sees it: its page and its box on that page, in points.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FrameState {
+    pub page: usize,
+    pub page_name: String,
+    /// x, y, w, h relative to the page's top-left corner.
+    pub bounds: [f64; 4],
+    pub kind: &'static str,
+    pub name: String,
+    /// The graphic shown, by asset id, and the graphic's place inside its frame.
+    pub graphic: Option<(u64, [f64; 6])>,
+    pub story: Option<String>,
+}
+
+/// A story as the parent sees it: its paragraphs' text and spacing (space before, after).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct StoryState {
+    pub paragraphs: Vec<String>,
+    pub spacing: Vec<[Option<f64>; 2]>,
+}
+
+/// The document's objects by source id. An id found twice (a copy) is left out: it names no one object.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Snapshot {
+    pub frames: BTreeMap<String, FrameState>,
+    pub stories: BTreeMap<String, StoryState>,
+}
+
+const MAX_DEPTH: usize = 64;
+
+fn walk<'a>(items: &'a [std::sync::Arc<Item>], out: &mut Vec<&'a Item>, depth: usize) {
+    if depth > MAX_DEPTH {
+        return;
+    }
+    for it in items {
+        out.push(it);
+        if let Content::Group { items } = &it.content {
+            walk(items, out, depth + 1);
+        }
+    }
+}
+
+pub(crate) fn snapshot(d: &Document) -> Snapshot {
+    let mut snap = Snapshot::default();
+    let mut twice = BTreeSet::new();
+    for (si, sp) in d.spreads.iter().enumerate() {
+        let mut all = Vec::new();
+        walk(&sp.items, &mut all, 0);
+        for it in all {
+            if it.source_id.is_empty() {
+                continue;
+            }
+            let b = it.bounds();
+            let cx = (b.x0 + b.x1) / 2.0;
+            let Some((pi, page)) = sp.pages.iter().enumerate().find(|(_, p)| p.x <= cx && cx <= p.x + p.width) else { continue };
+            let abs = d.first_page_of_spread(si).saturating_add(pi);
+            let graphic = match &it.content {
+                Content::Graphic(g) => Some((g.asset.0, g.xf.as_coeffs())),
+                _ => None,
+            };
+            let story = match &it.content {
+                Content::Text(t) => d.story(t.story).map(|s| s.source_id.clone()).filter(|s| !s.is_empty()),
+                _ => None,
+            };
+            let state = FrameState {
+                page: abs,
+                page_name: d.page_name(abs),
+                bounds: [b.x0 - page.x, b.y0, b.width(), b.height()],
+                kind: kind_of(it),
+                name: it.name.clone(),
+                graphic,
+                story,
+            };
+            if snap.frames.insert(it.source_id.clone(), state).is_some() {
+                twice.insert(it.source_id.clone());
+            }
+        }
+    }
+    for id in &twice {
+        snap.frames.remove(id);
+    }
+    let mut twice = BTreeSet::new();
+    for st in d.stories.values() {
+        if st.source_id.is_empty() {
+            continue;
+        }
+        let paragraphs: Vec<String> = st.para_ranges().into_iter().map(|r| st.text.get(r).unwrap_or_default().to_string()).collect();
+        let spacing = st.paras.iter().map(|p| [p.para.space_before, p.para.space_after]).collect();
+        if snap.stories.insert(st.source_id.clone(), StoryState { paragraphs, spacing }).is_some() {
+            twice.insert(st.source_id.clone());
+        }
+    }
+    for id in &twice {
+        snap.stories.remove(id);
+    }
+    snap
+}
+
+fn kind_of(it: &Item) -> &'static str {
+    match &it.content {
+        Content::Text(_) => "text",
+        Content::Graphic(_) => "picture",
+        Content::Group { .. } => "group",
+        Content::Unassigned => "shape",
+    }
+}
+
+fn round(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+fn frame_json(f: &FrameState) -> Value {
+    json!({"page": f.page, "pageName": f.page_name, "bounds": f.bounds.map(round)})
+}
+
+/// The common start and end of two paragraph lists: (start, before's end, after's end) of what differs.
+fn changed_block(a: &[String], b: &[String]) -> Option<(usize, usize, usize)> {
+    if a == b {
+        return None;
+    }
+    let start = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let tail = a[start..].iter().rev().zip(b[start..].iter().rev()).take_while(|(x, y)| x == y).count();
+    Some((start, a.len().saturating_sub(tail), b.len().saturating_sub(tail)))
+}
+
+/// The changed characters of one paragraph: (start, before's end, after's end) as character offsets.
+fn changed_chars(a: &str, b: &str) -> [usize; 3] {
+    let (ac, bc): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let start = ac.iter().zip(&bc).take_while(|(x, y)| x == y).count();
+    let max_tail = ac.len().min(bc.len()).saturating_sub(start);
+    let tail = ac.iter().rev().zip(bc.iter().rev()).take(max_tail).take_while(|(x, y)| x == y).count();
+    [start, ac.len().saturating_sub(tail), bc.len().saturating_sub(tail)]
+}
+
+/// What `now` changed against `last` (the state after the previous edit), each target reported against
+/// `base` (the document as opened): `[{kind, sourceId, …, from, to}]`. Kinds: `frame` (moved or resized),
+/// `delete`, `picture` (another graphic, or the graphic moved in its frame), `text` (paragraphs of a
+/// story), `spacing` (a paragraph's space before or after). A new object has no source id and is
+/// reported as `added`, with no key: nothing in the template names it.
+pub(crate) fn changes(base: &Snapshot, last: &Snapshot, now: &Snapshot, added: usize) -> Vec<Value> {
+    let mut out = Vec::new();
+    for (id, l) in &last.frames {
+        let Some(b) = base.frames.get(id) else { continue };
+        match now.frames.get(id) {
+            None => out.push(json!({"kind": "delete", "sourceId": id, "frameKind": b.kind, "name": b.name, "from": frame_json(b)})),
+            Some(n) => {
+                if n.bounds.iter().zip(&l.bounds).any(|(x, y)| (x - y).abs() > 0.01) || n.page != l.page {
+                    out.push(json!({"kind": "frame", "sourceId": id, "frameKind": b.kind, "name": b.name, "story": b.story, "from": frame_json(b), "to": frame_json(n)}));
+                }
+                if n.graphic != l.graphic {
+                    let replaced = n.graphic.map(|g| g.0) != b.graphic.map(|g| g.0);
+                    out.push(json!({"kind": "picture", "sourceId": id, "name": b.name, "replaced": replaced, "from": frame_json(b)}));
+                }
+            }
+        }
+    }
+    for (id, n) in &now.frames {
+        if !last.frames.contains_key(id) && base.frames.contains_key(id) {
+            // Undone delete: the frame is back where it was.
+            if let Some(b) = base.frames.get(id) {
+                out.push(json!({"kind": "frame", "sourceId": id, "frameKind": b.kind, "name": b.name, "story": b.story, "from": frame_json(b), "to": frame_json(n)}));
+            }
+        }
+    }
+    for (id, n) in &now.stories {
+        let (Some(l), Some(b)) = (last.stories.get(id), base.stories.get(id)) else { continue };
+        if l.paragraphs != n.paragraphs {
+            // Reported against the document as opened: the paragraphs that differ from it now.
+            let (start, b_end, n_end) = changed_block(&b.paragraphs, &n.paragraphs).unwrap_or((0, 0, 0));
+            let before = b.paragraphs.get(start..b_end).unwrap_or_default();
+            let after = n.paragraphs.get(start..n_end).unwrap_or_default();
+            let range = match (before, after) {
+                ([x], [y]) => Some(changed_chars(x, y)),
+                _ => None,
+            };
+            out.push(json!({"kind": "text", "story": id, "paragraph": start, "before": before, "after": after, "range": range,
+                "frames": frames_of(now, id)}));
+        }
+        if l.spacing != n.spacing && b.spacing.len() == n.spacing.len() {
+            for (i, (bs, ns)) in b.spacing.iter().zip(&n.spacing).enumerate() {
+                if l.spacing.get(i) != Some(ns) {
+                    out.push(json!({"kind": "spacing", "story": id, "paragraph": i, "text": n.paragraphs.get(i),
+                        "from": {"spaceBefore": bs[0], "spaceAfter": bs[1]}, "to": {"spaceBefore": ns[0], "spaceAfter": ns[1]}}));
+                }
+            }
+        }
+    }
+    if added > 0 {
+        out.push(json!({"kind": "added", "count": added}));
+    }
+    out
+}
+
+fn frames_of<'a>(s: &'a Snapshot, story: &str) -> Vec<&'a String> {
+    s.frames.iter().filter(|(_, f)| f.story.as_deref() == Some(story)).map(|(k, _)| k).collect()
+}
+
+/// Objects in the document with no source id: made in the editor.
+pub(crate) fn unkeyed(d: &Document) -> usize {
+    let mut all = Vec::new();
+    for sp in d.spreads.iter() {
+        walk(&sp.items, &mut all, 0);
+    }
+    all.iter().filter(|i| i.source_id.is_empty()).count()
+}
+
+/// Rewrites a command's params from source ids to the document's own: `sourceId` → `id`,
+/// `sourceIds` → `ids`, `sourceStory` → `story`. An id the document doesn't have (once) is an error.
+pub(crate) fn resolve(d: &Document, params: &Value) -> Result<Value, String> {
+    let Some(obj) = params.as_object() else { return Ok(params.clone()) };
+    let mut out = obj.clone();
+    let item = |sid: &str| -> Result<u64, String> {
+        let mut all = Vec::new();
+        for sp in d.spreads.iter() {
+            walk(&sp.items, &mut all, 0);
+        }
+        let mut hits = all.iter().filter(|i| i.source_id == sid);
+        match (hits.next(), hits.next()) {
+            (Some(i), None) => Ok(i.id.0),
+            (None, _) => Err(format!("no object {sid} in this document")),
+            _ => Err(format!("{sid} names more than one object")),
+        }
+    };
+    if let Some(sid) = obj.get("sourceId").and_then(Value::as_str) {
+        out.remove("sourceId");
+        out.insert("id".into(), json!(item(sid)?));
+    }
+    if let Some(list) = obj.get("sourceIds").and_then(Value::as_array) {
+        out.remove("sourceIds");
+        let ids: Result<Vec<u64>, String> =
+            list.iter().map(|v| v.as_str().ok_or_else(|| "sourceIds holds a non-string".to_string()).and_then(item)).collect();
+        out.insert("ids".into(), json!(ids?));
+    }
+    if let Some(sid) = obj.get("sourceStory").and_then(Value::as_str) {
+        out.remove("sourceStory");
+        let mut hits = d.stories.values().filter(|s| s.source_id == sid);
+        let story = match (hits.next(), hits.next()) {
+            (Some(s), None) => s.id.0,
+            (None, _) => return Err(format!("no story {sid} in this document")),
+            _ => return Err(format!("{sid} names more than one story")),
+        };
+        out.insert("story".into(), json!(story));
+    }
+    Ok(Value::Object(out))
+}
+
+/// One command of an `apply` message: `{command, params?}`.
+pub(crate) fn commands(v: &Value) -> Result<Vec<(String, Value)>, String> {
+    let list = v.as_array().ok_or("commands must be a list")?;
+    if list.len() > 10_000 {
+        return Err("too many commands".into());
+    }
+    list.iter()
+        .map(|c| {
+            let id = c.get("command").and_then(Value::as_str).ok_or("each command needs `command`")?;
+            Ok((id.to_string(), c.get("params").cloned().unwrap_or_else(|| json!({}))))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SPREAD: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<idPkg:Spread xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="16.0">
+  <Spread Self="sp1" PageCount="1" ItemTransform="1 0 0 1 0 0">
+    <Page Self="p1" GeometricBounds="0 0 700 500" ItemTransform="1 0 0 1 -250 -350"/>
+    <TextFrame Self="tCopy" ParentStory="sCopy" PreviousTextFrame="n" NextTextFrame="n" ItemTransform="1 0 0 1 -200 -300">
+      <Properties><PathGeometry><GeometryPathType PathOpen="false"><PathPointArray>
+        <PathPointType Anchor="0 0"/><PathPointType Anchor="0 200"/><PathPointType Anchor="300 200"/><PathPointType Anchor="300 0"/>
+      </PathPointArray></GeometryPathType></PathGeometry></Properties>
+    </TextFrame>
+    <Rectangle Self="rPhoto" ItemTransform="1 0 0 1 -200 0" ContentType="GraphicType">
+      <Properties><PathGeometry><GeometryPathType PathOpen="false"><PathPointArray>
+        <PathPointType Anchor="0 0"/><PathPointType Anchor="0 100"/><PathPointType Anchor="150 100"/><PathPointType Anchor="150 0"/>
+      </PathPointArray></GeometryPathType></PathGeometry></Properties>
+    </Rectangle>
+  </Spread>
+</idPkg:Spread>"#;
+
+    const STORY: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<idPkg:Story xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="16.0">
+  <Story Self="sCopy">
+    <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/$ID/NormalParagraphStyle">
+      <CharacterStyleRange AppliedCharacterStyle="CharacterStyle/$ID/[No character style]">
+        <Content>Your plan pays 80% after the deductible.</Content><Br/>
+        <Content>Call us any time.</Content>
+      </CharacterStyleRange>
+    </ParagraphStyleRange>
+  </Story>
+</idPkg:Story>"#;
+
+    const DESIGNMAP: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Document xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="16.0" Self="d" StoryList="sCopy">
+<idPkg:Spread src="Spreads/Spread_sp1.xml"/>
+<idPkg:Story src="Stories/Story_sCopy.xml"/>
+</Document>"#;
+
+    fn idml() -> Vec<u8> {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+        let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let stored = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        w.start_file("mimetype", stored).unwrap();
+        w.write_all(b"application/vnd.adobe.indesign-idml-package").unwrap();
+        for (n, c) in [("designmap.xml", DESIGNMAP), ("Spreads/Spread_sp1.xml", SPREAD), ("Stories/Story_sCopy.xml", STORY)] {
+            w.start_file(n, SimpleFileOptions::default()).unwrap();
+            w.write_all(c.as_bytes()).unwrap();
+        }
+        w.finish().unwrap().into_inner()
+    }
+
+    fn session() -> designcraft_engine::Session {
+        let mut s = designcraft_engine::Session::new();
+        let b64 = designcraft_engine::cmd::base64_encode(&idml());
+        s.execute("file.openBytes", &json!({"name": "guide.idml", "base64": b64})).unwrap();
+        s
+    }
+
+    #[test]
+    fn a_snapshot_names_frames_and_stories_by_their_template_ids() {
+        let s = session();
+        let snap = snapshot(&s.doc().unwrap().doc);
+        assert_eq!(snap.frames.keys().collect::<Vec<_>>(), ["rPhoto", "tCopy"]);
+        let t = &snap.frames["tCopy"];
+        assert_eq!(t.bounds, [50.0, 50.0, 300.0, 200.0], "page-relative");
+        assert_eq!(t.story.as_deref(), Some("sCopy"));
+        assert_eq!(snap.stories["sCopy"].paragraphs, ["Your plan pays 80% after the deductible.", "Call us any time."]);
+        assert_eq!(unkeyed(&s.doc().unwrap().doc), 0, "every imported frame has its id");
+    }
+
+    #[test]
+    fn a_move_by_command_is_reported_against_the_frame_as_opened() {
+        let mut s = session();
+        let base = snapshot(&s.doc().unwrap().doc);
+        let p = resolve(&s.doc().unwrap().doc, &json!({"sourceIds": ["rPhoto"], "dx": 20, "dy": -10})).unwrap();
+        s.execute("transform.move", &p).unwrap();
+        let one = snapshot(&s.doc().unwrap().doc);
+        let c = changes(&base, &base, &one, 0);
+        assert_eq!(c.len(), 1, "{c:?}");
+        assert_eq!(c[0]["kind"], "frame");
+        assert_eq!(c[0]["sourceId"], "rPhoto");
+        assert_eq!(c[0]["from"]["bounds"], json!([50.0, 350.0, 150.0, 100.0]));
+        assert_eq!(c[0]["to"]["bounds"], json!([70.0, 340.0, 150.0, 100.0]));
+        // A second move: still reported from where it was opened.
+        s.execute("transform.move", &p).unwrap();
+        let two = snapshot(&s.doc().unwrap().doc);
+        let c = changes(&base, &one, &two, 0);
+        assert_eq!(c[0]["to"]["bounds"], json!([90.0, 330.0, 150.0, 100.0]));
+        assert_eq!(c[0]["from"]["bounds"], json!([50.0, 350.0, 150.0, 100.0]));
+    }
+
+    #[test]
+    fn a_text_edit_names_its_story_paragraph_and_range() {
+        let mut s = session();
+        let base = snapshot(&s.doc().unwrap().doc);
+        let mut d = (*s.doc().unwrap().doc).clone();
+        let sid = *d.stories.keys().next().unwrap();
+        let st = d.story_mut(sid).unwrap();
+        st.insert(st.text.find("any").unwrap(), "us or write to ");
+        let now = snapshot(&d);
+        let c = changes(&base, &base, &now, 0);
+        assert_eq!(c.len(), 1, "{c:?}");
+        assert_eq!(c[0]["kind"], "text");
+        assert_eq!(c[0]["story"], "sCopy");
+        assert_eq!(c[0]["paragraph"], 1);
+        assert_eq!(c[0]["before"], json!(["Call us any time."]));
+        assert_eq!(c[0]["after"], json!(["Call us us or write to any time."]));
+        assert_eq!(c[0]["range"], json!([8, 8, 23]));
+        assert_eq!(c[0]["frames"], json!(["tCopy"]));
+        let _ = &mut s;
+    }
+
+    #[test]
+    fn a_delete_and_an_unknown_id_are_told_apart() {
+        let mut s = session();
+        let base = snapshot(&s.doc().unwrap().doc);
+        let p = resolve(&s.doc().unwrap().doc, &json!({"sourceIds": ["rPhoto"]})).unwrap();
+        s.execute("edit.clear", &p).unwrap();
+        let now = snapshot(&s.doc().unwrap().doc);
+        let c = changes(&base, &base, &now, 0);
+        assert_eq!(c[0]["kind"], "delete");
+        assert!(resolve(&s.doc().unwrap().doc, &json!({"sourceId": "rPhoto"})).unwrap_err().contains("no object"));
+        assert!(commands(&json!([{"params": {}}])).is_err());
+        assert_eq!(commands(&json!([{"command": "edit.undo"}])).unwrap(), vec![("edit.undo".to_string(), json!({}))]);
+    }
+}
