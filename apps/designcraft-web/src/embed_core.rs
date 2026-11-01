@@ -36,6 +36,8 @@ pub(crate) struct Spacing {
     pub space_before: f64,
     pub space_after: f64,
     pub leading: Option<f64>,
+    /// Its runs set different leadings (`leading` is then the largest).
+    pub leading_mixed: bool,
     pub auto_leading: f64,
     pub tracking: Option<f64>,
     pub size: [f64; 2],
@@ -137,6 +139,7 @@ fn spacing_of(d: &Document, st: &designcraft_doc::Story) -> Vec<Spacing> {
         .map(|(p, r)| {
             let (pp, cp) = d.styles.resolve_para(p);
             let mut leading: Option<Option<f64>> = None;
+            let mut leading_mixed = false;
             let mut tracking: Option<Option<f64>> = None;
             let mut size = [f64::INFINITY, 0.0f64];
             for (rr, f) in &runs {
@@ -153,6 +156,13 @@ fn spacing_of(d: &Document, st: &designcraft_doc::Story) -> Vec<Spacing> {
                 leading = Some(match leading {
                     None => lead,
                     Some(prev) => match (prev, lead) {
+                        (a, b) if a != b && !matches!((a, b), (Some(x), Some(y)) if (x - y).abs() < 1e-6) => {
+                            leading_mixed = true;
+                            match (a, b) {
+                                (Some(x), Some(y)) => Some(x.max(y)),
+                                (x, y) => x.or(y),
+                            }
+                        }
                         (Some(a), Some(b)) => Some(a.max(b)),
                         (a, b) => a.or(b),
                     },
@@ -171,6 +181,7 @@ fn spacing_of(d: &Document, st: &designcraft_doc::Story) -> Vec<Spacing> {
                 space_before: pp.space_before,
                 space_after: pp.space_after,
                 leading: leading.flatten(),
+                leading_mixed,
                 auto_leading: pp.auto_leading,
                 tracking: tracking.unwrap_or(Some(cp.tracking)),
                 size,
@@ -180,7 +191,7 @@ fn spacing_of(d: &Document, st: &designcraft_doc::Story) -> Vec<Spacing> {
 }
 
 fn spacing_json(s: &Spacing) -> Value {
-    json!({"spaceBefore": round(s.space_before), "spaceAfter": round(s.space_after), "leading": s.leading.map(round),
+    json!({"spaceBefore": round(s.space_before), "spaceAfter": round(s.space_after), "leading": s.leading.map(round), "leadingMixed": s.leading_mixed,
         "autoLeading": s.auto_leading, "tracking": s.tracking.map(round), "size": s.size.map(round)})
 }
 
@@ -506,11 +517,25 @@ mod tests {
         assert_eq!(spacing[0]["to"]["leading"], 16.0);
         assert_eq!(spacing[0]["to"]["tracking"], -10.0);
         assert_eq!(spacing[0]["to"]["size"], json!([12.0, 12.0]));
+        assert_eq!(spacing[0]["to"]["leadingMixed"], false);
         let inset: Vec<_> = c.iter().filter(|c| c["kind"] == "inset").collect();
         assert_eq!(inset.len(), 1, "{c:?}");
         assert_eq!(inset[0]["sourceId"], "tCopy");
         assert_eq!(inset[0]["insetTo"], json!([4.0, 6.0, 4.0, 6.0]));
         assert_eq!(inset[0]["story"], "sCopy");
+    }
+
+    #[test]
+    fn leading_set_on_part_of_a_paragraph_is_reported_mixed() {
+        let mut s = session();
+        let base = snapshot(&s.doc().unwrap().doc);
+        let sid = *s.doc().unwrap().doc.stories.keys().next().unwrap();
+        s.execute("text.select", &json!({"story": sid.0, "anchor": 0, "focus": 4})).unwrap();
+        s.execute("type.char", &json!({"attrs": {"leading": {"kind": "points", "value": 9}}})).unwrap();
+        let c = changes(&base, &base, &snapshot(&s.doc().unwrap().doc), 0);
+        assert_eq!(c.len(), 1, "{c:?}");
+        assert_eq!(c[0]["paragraph"], 0);
+        assert_eq!(c[0]["to"]["leadingMixed"], true);
     }
 
     #[test]
