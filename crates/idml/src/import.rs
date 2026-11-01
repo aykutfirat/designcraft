@@ -2121,6 +2121,7 @@ impl<'r> Importer<'r> {
             editorial: Vec::new(),
             link: None,
             file_link: None,
+            source_id: e.get("Self").unwrap_or("").to_string(),
         };
         st.fix_notes();
         st.fix_marks();
@@ -2829,6 +2830,7 @@ impl<'r> Importer<'r> {
         let layer = e.get("ItemLayer").and_then(|l| self.layer_ids.get(l)).copied().unwrap_or_else(|| self.layers[0].id);
         let path = e.prop_el("PathGeometry").map(path_of).unwrap_or_default();
         let mut it = Item::new(id, layer, shape, path);
+        it.source_id = e.get("Self").unwrap_or("").to_string();
         it.xf = parent * parse_affine(e.get("ItemTransform"));
         it.name = e.get("Name").filter(|n| *n != "$ID/").unwrap_or("").to_string();
         it.locked = e.get("Locked") == Some("true");

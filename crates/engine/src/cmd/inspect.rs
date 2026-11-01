@@ -52,6 +52,9 @@ fn item_json(it: &Item) -> Value {
         "bounds": [b.x0, b.y0, b.x1, b.y1], "fill": it.fill.swatch, "stroke": {"swatch": it.stroke.swatch, "weight": it.stroke.weight},
         "locked": it.locked, "hidden": it.hidden,
     });
+    if !it.source_id.is_empty() {
+        v["sourceId"] = json!(it.source_id);
+    }
     match &it.content {
         Content::Text(t) => {
             v["story"] = json!(t.story.0);
@@ -116,7 +119,8 @@ fn inspect(s: &mut Session, _p: &Value) -> Result<Value> {
             let cs = s.cache.get(d, story.id, None);
             let preview: String = story.text.chars().take(80).collect();
             json!({"id": story.id.0, "frames": story.frames.iter().map(|f| f.0).collect::<Vec<_>>(), "length": story.len(), "paragraphs": story.paras.len(),
-                "overset": cs.overset_at.is_some(), "lines": cs.line_count(), "preview": preview, "tables": story_tables(story)})
+                "overset": cs.overset_at.is_some(), "lines": cs.line_count(), "preview": preview,
+                "sourceId": (!story.source_id.is_empty()).then_some(&story.source_id), "tables": story_tables(story)})
         })
         .collect();
     Ok(json!({

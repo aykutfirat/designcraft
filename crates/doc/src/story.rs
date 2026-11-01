@@ -158,6 +158,10 @@ pub struct Story {
     /// File › Place with Create Links: the text file the story was placed from (Links panel).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_link: Option<TextFileLink>,
+    /// The story's `Self` id in the IDML it was imported from, kept so an export writes it back
+    /// and an outside tool can find the same story again in the next build of that file.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source_id: String,
 }
 
 /// A linked text file: where a placed story came from, what the file held, and the Word Import
@@ -212,6 +216,7 @@ impl Story {
             editorial: Vec::new(),
             link: None,
             file_link: None,
+            source_id: String::new(),
         }
     }
 

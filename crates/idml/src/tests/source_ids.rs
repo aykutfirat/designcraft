@@ -1,0 +1,67 @@
+//! Frames and stories keep the `Self` ids of the IDML they came from, through import and export, so
+//! a tool that builds the same file again from a template can find the same frame or story.
+
+use designcraft_doc::{Content, ItemId};
+
+use super::*;
+
+fn sources(d: &Document) -> (Vec<String>, Vec<String>) {
+    let mut items: Vec<String> = d.spreads.iter().flat_map(|sp| sp.items.iter()).map(|it| it.source_id.clone()).collect();
+    items.sort();
+    let mut stories: Vec<String> = d.stories.values().map(|s| s.source_id.clone()).collect();
+    stories.sort();
+    (items, stories)
+}
+
+fn selfs(xml: &str) -> Vec<String> {
+    xml.split(" Self=\"").skip(1).filter_map(|r| r.split('"').next()).map(str::to_string).collect()
+}
+
+#[test]
+fn import_keeps_each_frame_and_story_self_id() {
+    let d = import_idml_with(&fixture(), &|_| None).unwrap();
+    let (items, stories) = sources(&d);
+    assert_eq!(items, ["g", "img", "t1", "t2"]);
+    assert_eq!(stories, ["s1"]);
+    let group = d.spreads[0].items.iter().find(|i| i.source_id == "g").unwrap();
+    let Content::Group { items } = &group.content else { panic!("a group") };
+    assert_eq!(items[0].source_id, "o", "a grouped item keeps its id too");
+    assert_eq!(d.parents[0].items[0].source_id, "mr", "and a parent page's");
+}
+
+#[test]
+fn export_writes_the_imported_ids_back_and_threads_by_them() {
+    let d = import_idml_with(&fixture(), &|_| None).unwrap();
+    let bytes = export_idml(&d);
+    let spread = zip_text(&bytes, "Spreads/");
+    assert!(spread.contains(r#"Self="t1" ParentStory="s1" PreviousTextFrame="n" NextTextFrame="t2""#), "{spread}");
+    assert!(spread.contains(r#"Self="t2" ParentStory="s1" PreviousTextFrame="t1" NextTextFrame="n""#));
+    assert!(zip_text(&bytes, "designmap.xml").contains(r#"StoryList="s1""#));
+    assert!(zip_text(&bytes, "Stories/Story_s1.xml").contains(r#"<Story Self="s1""#));
+    let back = import_idml_with(&bytes, &|_| None).unwrap();
+    assert_eq!(sources(&back), sources(&d), "a second round trip finds the same ids");
+    assert_eq!(back.stories.values().next().unwrap().frames.len(), 2, "the thread survives");
+}
+
+#[test]
+fn a_copy_or_a_clash_gets_a_fresh_id_and_every_self_stays_unique() {
+    let mut d = import_idml_with(&fixture(), &|_| None).unwrap();
+    // A copy of t1 (as Duplicate makes one) and an item whose source id is what another object is written as.
+    let mut copy = (*d.spreads[0].items[0]).clone();
+    copy.id = ItemId(d.alloc());
+    let layer_uid = crate::export::uid(d.layers[0].id.0);
+    let spread = std::sync::Arc::make_mut(&mut d.spreads[0]);
+    spread.items.push(std::sync::Arc::new(copy));
+    std::sync::Arc::make_mut(&mut spread.items[1]).source_id = layer_uid.clone();
+    let bytes = export_idml(&d);
+    let mut all = Vec::new();
+    for prefix in ["Spreads/", "MasterSpreads/", "Stories/", "designmap.xml", "Resources/"] {
+        all.extend(selfs(&zip_text(&bytes, prefix)));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let dup: Vec<_> = all.iter().filter(|s| !seen.insert(s.as_str())).collect();
+    assert!(dup.is_empty(), "duplicate Self ids {dup:?}");
+    let spread_xml = zip_text(&bytes, "Spreads/");
+    assert_eq!(spread_xml.matches(r#"Self="t1""#).count(), 1, "the copy is written under another id");
+    assert!(import_idml_with(&bytes, &|_| None).is_ok());
+}
