@@ -14,6 +14,9 @@
 //!   edit (see [`crate::embed_core::changes`]): what it changed, by source id, from the document as opened;
 //! - `{type: "designcraft:asset", sourceId, name, mime, bytes: Uint8Array}` before an edit that put another
 //!   picture in a template frame (File › Place): the picture itself, for the parent to keep;
+//! - an edit's changes include `{kind: "objects", items: [...]}` whenever an object made in the editor changed: every
+//!   such object, whole (see [`crate::embed_core::made`]); a new picture's bytes come first as `designcraft:asset`
+//!   with `sourceId: "new:<id>"`. `designcraft:opened` carries the document's `palette` (swatches, paragraph styles);
 //! - `{type: "designcraft:selection", items: [{sourceId, kind, name}], text: {story, paragraph} | null}` when the
 //!   selection or the text caret's paragraph changes;
 //! - `{type: "designcraft:applied", results: [...]}`, and `{type: "designcraft:error", message}`.
@@ -27,7 +30,7 @@ use designcraft_ui_egui::DesignApp;
 use serde_json::{Value, json};
 use wasm_bindgen::JsCast as _;
 
-use crate::embed_core::{Snapshot, asset_of, changes, commands, resolve, selection, snapshot, unkeyed};
+use crate::embed_core::{Snapshot, asset_of, changes, commands, made, palette, resolve, selection, snapshot};
 
 pub(crate) enum Inbound {
     Open { name: String, bytes: Vec<u8> },
@@ -45,6 +48,8 @@ pub(crate) struct Embed {
     last: Snapshot,
     journal: usize,
     selected: (Vec<designcraft_doc::ItemId>, Option<(u64, usize)>),
+    /// The objects made in the editor as last reported.
+    made: Vec<Value>,
 }
 
 fn parent() -> Option<web_sys::Window> {
@@ -63,6 +68,14 @@ pub(crate) fn post(msg: &Value) {
     if let Err(e) = p.post_message(&v, &origin()) {
         log::warn!("embed: couldn't post to the parent: {e:?}");
     }
+}
+
+/// The picture an object made in the editor shows (by its editor id).
+fn new_asset(d: &Document, id: u64) -> Option<Arc<designcraft_doc::Asset>> {
+    d.spreads.iter().flat_map(|sp| sp.items.iter()).find(|i| i.id.0 == id).and_then(|i| match &i.content {
+        designcraft_doc::Content::Graphic(g) => d.assets.get(&g.asset).cloned(),
+        _ => None,
+    })
 }
 
 /// Posts a picture's bytes to the parent (a structured clone: no JSON for megabytes).
@@ -137,7 +150,7 @@ pub(crate) fn listen(ctx: egui::Context) -> Result<Embed, wasm_bindgen::JsValue>
     window.add_event_listener_with_callback("message", cb.as_ref().unchecked_ref())?;
     cb.forget();
     post(&json!({"type": "designcraft:ready"}));
-    Ok(Embed { queue, doc: None, base: Snapshot::default(), last: Snapshot::default(), journal: 0, selected: (Vec::new(), None) })
+    Ok(Embed { queue, doc: None, base: Snapshot::default(), last: Snapshot::default(), journal: 0, selected: (Vec::new(), None), made: Vec::new() })
 }
 
 impl Embed {
@@ -153,7 +166,8 @@ impl Embed {
                             self.reset(app);
                             let title = app.session.doc().map(|d| d.title()).unwrap_or_default();
                             post(&json!({"type": "designcraft:opened", "title": title, "warnings": r.get("warnings"),
-                                "frames": self.base.frames.len(), "stories": self.base.stories.len()}));
+                                "frames": self.base.frames.len(), "stories": self.base.stories.len(),
+                                "palette": app.session.doc().map(|d| palette(&d.doc)).unwrap_or(Value::Null)}));
                         }
                         Err(e) => post(&json!({"type": "designcraft:error", "message": format!("open: {e}")})),
                     }
@@ -192,9 +206,11 @@ impl Embed {
             return;
         }
         self.selected = now;
+        // A story made in the editor is named by its first frame, `new:<editor id>`, as the objects report names it.
         let text = caret.and_then(|(sid, at)| {
             let story = st.doc.story(designcraft_doc::StoryId(sid))?;
-            (!story.source_id.is_empty()).then(|| json!({"story": story.source_id, "paragraph": story.para_at(at)}))
+            let name = if story.source_id.is_empty() { format!("new:{}", story.frames.first()?.0) } else { story.source_id.clone() };
+            Some(json!({"story": name, "paragraph": story.para_at(at)}))
         });
         post(&json!({"type": "designcraft:selection", "items": selection(&st.doc, &self.selected.0), "text": text}));
     }
@@ -205,6 +221,7 @@ impl Embed {
         self.base = snapshot(&st.doc);
         self.last = self.base.clone();
         self.journal = app.session.journal.len();
+        self.made = made(&st.doc);
     }
 
     /// After a committed edit (the document changed and no drag or typing preview is open), posts what
@@ -219,7 +236,21 @@ impl Embed {
             return;
         }
         let now = snapshot(&st.doc);
-        let found = changes(&self.base, &self.last, &now, unkeyed(&st.doc).saturating_sub(unkeyed(doc)));
+        let mut found = changes(&self.base, &self.last, &now, 0);
+        // Objects made in the editor: all of them, whenever any changed (the parent keeps the whole set).
+        let objects = made(&st.doc);
+        if objects != self.made {
+            for o in &objects {
+                let changed_picture = o.get("asset").is_some() && !self.made.iter().any(|m| m["id"] == o["id"] && m["asset"] == o["asset"]);
+                if changed_picture {
+                    if let Some(a) = o["id"].as_u64().and_then(|id| new_asset(&st.doc, id)) {
+                        post_asset(&format!("new:{}", o["id"]), &a);
+                    }
+                }
+            }
+            found.push(json!({"kind": "objects", "items": objects}));
+            self.made = objects;
+        }
         let journal = &app.session.journal;
         let sent: Vec<Value> = journal.get(self.journal..).unwrap_or_default().iter().map(|(c, p)| json!({"command": c, "params": p})).collect();
         self.journal = journal.len();

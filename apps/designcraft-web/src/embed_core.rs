@@ -230,7 +230,7 @@ pub(crate) fn asset_of(d: &Document, source_id: &str) -> Option<std::sync::Arc<d
     }
 }
 
-/// What is selected, by source id and kind (`[]`: nothing the template names).
+/// What is selected, by source id and kind; an object made in the editor as `new:<editor id>`.
 pub(crate) fn selection(d: &Document, items: &[designcraft_doc::ItemId]) -> Vec<Value> {
     let mut all = Vec::new();
     for sp in d.spreads.iter() {
@@ -239,8 +239,8 @@ pub(crate) fn selection(d: &Document, items: &[designcraft_doc::ItemId]) -> Vec<
     items
         .iter()
         .filter_map(|id| all.iter().find(|i| i.id == *id))
-        .filter(|i| !i.source_id.is_empty())
-        .map(|i| json!({"sourceId": i.source_id, "kind": kind_of(i), "name": i.name}))
+        // An object made in the editor is named `new:<its editor id>`, as the objects report names it.
+        .map(|i| json!({"sourceId": if i.source_id.is_empty() { format!("new:{}", i.id.0) } else { i.source_id.clone() }, "kind": kind_of(i), "name": i.name}))
         .collect()
 }
 
@@ -360,7 +360,67 @@ fn frames_of<'a>(s: &'a Snapshot, story: &str) -> Vec<&'a String> {
     s.frames.iter().filter(|(_, f)| f.story.as_deref() == Some(story)).map(|(k, _)| k).collect()
 }
 
+/// What the document as opened offers an object made in the editor: its swatches and paragraph styles (the house
+/// style's own, ADR 0008), for the parent to hold new objects to.
+pub(crate) fn palette(d: &Document) -> Value {
+    json!({"swatches": d.swatches.iter().map(|s| &s.name).collect::<Vec<_>>(),
+        "paragraphStyles": d.styles.paragraph.iter().map(|s| &s.name).collect::<Vec<_>>()})
+}
+
+/// Every object made in the editor (no source id, outside any group), as the parent keeps it: its editor id, kind,
+/// page and box on it, fill and stroke swatches, a text frame's paragraphs (style and text) and whether any of its
+/// text is formatted locally, a picture frame's picture and its place. Reported whole after each edit.
+pub(crate) fn made(d: &Document) -> Vec<Value> {
+    let mut out = Vec::new();
+    for (si, sp) in d.spreads.iter().enumerate() {
+        for it in sp.items.iter().filter(|i| i.source_id.is_empty()) {
+            let b = it.bounds();
+            let cx = (b.x0 + b.x1) / 2.0;
+            let Some((pi, page)) = sp.pages.iter().enumerate().find(|(_, p)| p.x <= cx && cx <= p.x + p.width) else { continue };
+            let abs = d.first_page_of_spread(si).saturating_add(pi);
+            let bounds = [b.x0 - page.x, b.y0, b.width(), b.height()].map(round);
+            let shape = format!("{:?}", it.shape).to_lowercase();
+            let fill = (!it.fill.swatch.is_empty()).then_some(&it.fill.swatch);
+            let stroke = (!it.stroke.swatch.is_empty()).then_some(&it.stroke.swatch);
+            let c = it.xf.as_coeffs();
+            let rotated = c[1].abs() > 1e-6 || c[2].abs() > 1e-6;
+            let mut v = json!({"id": it.id.0, "kind": kind_of(it), "page": abs, "pageName": d.page_name(abs), "bounds": bounds,
+                "shape": shape, "fill": fill, "stroke": {"swatch": stroke, "weight": it.stroke.weight}, "rotated": rotated});
+            match &it.content {
+                Content::Text(t) => {
+                    if let Some(st) = d.story(t.story) {
+                        let ranges = st.para_ranges();
+                        v["paragraphs"] = json!(
+                            st.paras
+                                .iter()
+                                .zip(&ranges)
+                                .map(|(p, r)| json!({"style": p.style, "text": st.text.get(r.clone()).unwrap_or_default()}))
+                                .collect::<Vec<_>>()
+                        );
+                        let local = st.paras.iter().any(|p| !p.para.is_empty() || !p.chars.is_empty())
+                            || st.chars.iter().any(|r| {
+                                !r.format.over.is_empty() || (r.format.style != designcraft_doc::NO_CHAR_STYLE && !r.format.style.is_empty())
+                            });
+                        v["localFormatting"] = json!(local);
+                        v["inset"] = json!(t.options.inset);
+                    }
+                }
+                Content::Graphic(g) => {
+                    if let Some(a) = d.assets.get(&g.asset) {
+                        v["asset"] = json!({"name": a.name, "mime": a.mime});
+                    }
+                    v["place"] = place_json(place_of(it, g));
+                }
+                _ => {}
+            }
+            out.push(v);
+        }
+    }
+    out
+}
+
 /// Objects in the document with no source id: made in the editor.
+#[cfg(test)]
 pub(crate) fn unkeyed(d: &Document) -> usize {
     let mut all = Vec::new();
     for sp in d.spreads.iter() {
@@ -392,7 +452,12 @@ pub(crate) fn resolve(d: &Document, params: &Value) -> Result<Value, String> {
     }
     if let Some(sid) = obj.get("sourceFrame").and_then(Value::as_str) {
         out.remove("sourceFrame");
-        out.insert("frame".into(), json!(item(sid)?));
+        // `new:<id>`: an object made in the editor, by its editor id.
+        let id = match sid.strip_prefix("new:").and_then(|n| n.parse::<u64>().ok()) {
+            Some(n) => n,
+            None => item(sid)?,
+        };
+        out.insert("frame".into(), json!(id));
     }
     if let Some(list) = obj.get("sourceIds").and_then(Value::as_array) {
         out.remove("sourceIds");
@@ -653,6 +718,28 @@ mod tests {
         assert_eq!(c[0]["paragraph"], 0);
         assert_eq!(c[0]["before"], json!(["Your plan pays 80% after the deductible."]));
         assert_eq!(c[0]["after"], json!([]));
+    }
+
+    #[test]
+    fn objects_made_in_the_editor_are_reported_whole_with_the_palette_as_opened() {
+        let mut s = session();
+        let pal = palette(&s.doc().unwrap().doc);
+        assert!(pal["paragraphStyles"].as_array().unwrap().iter().any(|n| n == "[Basic Paragraph]"), "{pal}");
+        assert!(made(&s.doc().unwrap().doc).is_empty());
+        let f = s.execute("frame.create", &json!({"rect": [300, 100, 450, 160]})).unwrap()["id"].as_u64().unwrap();
+        s.execute("text.placeCaret", &json!({"frame": f, "point": [310, 110]})).unwrap();
+        s.execute("text.insert", &json!({"text": "Ask HR", "raw": true})).unwrap();
+        let m = made(&s.doc().unwrap().doc);
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert_eq!(m[0]["kind"], "text");
+        assert_eq!(m[0]["bounds"], json!([300.0, 100.0, 150.0, 60.0]), "on its page");
+        assert_eq!(m[0]["paragraphs"][0]["text"], "Ask HR");
+        assert_eq!(m[0]["localFormatting"], false);
+        // A size set on its text by hand is local formatting (the template's styles only).
+        let sid = s.doc().unwrap().doc.stories.values().find(|st| st.text == "Ask HR").unwrap().id;
+        s.execute("text.select", &json!({"story": sid.0, "anchor": 0, "focus": 3})).unwrap();
+        s.execute("type.char", &json!({"attrs": {"size": 30}})).unwrap();
+        assert_eq!(made(&s.doc().unwrap().doc)[0]["localFormatting"], true);
     }
 
     #[test]
