@@ -24,13 +24,28 @@ pub(crate) struct FrameState {
     /// The graphic shown, by asset id, and the graphic's place inside its frame.
     pub graphic: Option<(u64, [f64; 6])>,
     pub story: Option<String>,
+    /// A text frame's inset spacing: top, left, bottom, right.
+    pub inset: Option<[f64; 4]>,
 }
 
-/// A story as the parent sees it: its paragraphs' text and spacing (space before, after).
+/// A paragraph's spacing as it prints (its styles and local overrides resolved): space before and after,
+/// leading (points; None is auto), tracking (thousandths of an em; None when its runs differ), and its
+/// type's point sizes, smallest and largest, so the parent can hold the guide's floors.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Spacing {
+    pub space_before: f64,
+    pub space_after: f64,
+    pub leading: Option<f64>,
+    pub auto_leading: f64,
+    pub tracking: Option<f64>,
+    pub size: [f64; 2],
+}
+
+/// A story as the parent sees it: its paragraphs' text and spacing.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct StoryState {
     pub paragraphs: Vec<String>,
-    pub spacing: Vec<[Option<f64>; 2]>,
+    pub spacing: Vec<Spacing>,
 }
 
 /// The document's objects by source id. An id found twice (a copy) is left out: it names no one object.
@@ -72,9 +87,9 @@ pub(crate) fn snapshot(d: &Document) -> Snapshot {
                 Content::Graphic(g) => Some((g.asset.0, g.xf.as_coeffs())),
                 _ => None,
             };
-            let story = match &it.content {
-                Content::Text(t) => d.story(t.story).map(|s| s.source_id.clone()).filter(|s| !s.is_empty()),
-                _ => None,
+            let (story, inset) = match &it.content {
+                Content::Text(t) => (d.story(t.story).map(|s| s.source_id.clone()).filter(|s| !s.is_empty()), Some(t.options.inset)),
+                _ => (None, None),
             };
             let state = FrameState {
                 page: abs,
@@ -84,6 +99,7 @@ pub(crate) fn snapshot(d: &Document) -> Snapshot {
                 name: it.name.clone(),
                 graphic,
                 story,
+                inset,
             };
             if snap.frames.insert(it.source_id.clone(), state).is_some() {
                 twice.insert(it.source_id.clone());
@@ -99,7 +115,7 @@ pub(crate) fn snapshot(d: &Document) -> Snapshot {
             continue;
         }
         let paragraphs: Vec<String> = st.para_ranges().into_iter().map(|r| st.text.get(r).unwrap_or_default().to_string()).collect();
-        let spacing = st.paras.iter().map(|p| [p.para.space_before, p.para.space_after]).collect();
+        let spacing = spacing_of(d, st);
         if snap.stories.insert(st.source_id.clone(), StoryState { paragraphs, spacing }).is_some() {
             twice.insert(st.source_id.clone());
         }
@@ -108,6 +124,64 @@ pub(crate) fn snapshot(d: &Document) -> Snapshot {
         snap.stories.remove(id);
     }
     snap
+}
+
+/// Each paragraph's spacing as it prints: the paragraph style and local overrides, and its runs' leading,
+/// tracking and sizes.
+fn spacing_of(d: &Document, st: &designcraft_doc::Story) -> Vec<Spacing> {
+    let ranges = st.para_ranges();
+    let runs: Vec<_> = st.runs().collect();
+    st.paras
+        .iter()
+        .zip(&ranges)
+        .map(|(p, r)| {
+            let (pp, cp) = d.styles.resolve_para(p);
+            let mut leading: Option<Option<f64>> = None;
+            let mut tracking: Option<Option<f64>> = None;
+            let mut size = [f64::INFINITY, 0.0f64];
+            for (rr, f) in &runs {
+                // The runs of this paragraph (an empty paragraph: the run at its start).
+                let touches = if r.is_empty() { rr.start <= r.start && r.start <= rr.end } else { rr.start < r.end && rr.end > r.start };
+                if !touches {
+                    continue;
+                }
+                let c = d.styles.resolve_char(&cp, f);
+                let lead = match c.leading {
+                    designcraft_doc::Leading::Auto => None,
+                    designcraft_doc::Leading::Points(v) => Some(v),
+                };
+                leading = Some(match leading {
+                    None => lead,
+                    Some(prev) => match (prev, lead) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (a, b) => a.or(b),
+                    },
+                });
+                tracking = Some(match tracking {
+                    None => Some(c.tracking),
+                    Some(Some(t)) if (t - c.tracking).abs() < 1e-6 => Some(t),
+                    _ => None,
+                });
+                size = [size[0].min(c.size), size[1].max(c.size)];
+            }
+            if size[1] == 0.0 {
+                size = [cp.size, cp.size];
+            }
+            Spacing {
+                space_before: pp.space_before,
+                space_after: pp.space_after,
+                leading: leading.flatten(),
+                auto_leading: pp.auto_leading,
+                tracking: tracking.unwrap_or(Some(cp.tracking)),
+                size,
+            }
+        })
+        .collect()
+}
+
+fn spacing_json(s: &Spacing) -> Value {
+    json!({"spaceBefore": round(s.space_before), "spaceAfter": round(s.space_after), "leading": s.leading.map(round),
+        "autoLeading": s.auto_leading, "tracking": s.tracking.map(round), "size": s.size.map(round)})
 }
 
 fn kind_of(it: &Item) -> &'static str {
@@ -148,8 +222,9 @@ fn changed_chars(a: &str, b: &str) -> [usize; 3] {
 
 /// What `now` changed against `last` (the state after the previous edit), each target reported against
 /// `base` (the document as opened): `[{kind, sourceId, …, from, to}]`. Kinds: `frame` (moved or resized),
-/// `delete`, `picture` (another graphic, or the graphic moved in its frame), `text` (paragraphs of a
-/// story), `spacing` (a paragraph's space before or after). A new object has no source id and is
+/// `delete`, `picture` (another graphic, or the graphic moved in its frame), `inset` (a text frame's
+/// inset spacing), `text` (paragraphs of a story), `spacing` (a paragraph's space before or after,
+/// leading or tracking, with its type's sizes). A new object has no source id and is
 /// reported as `added`, with no key: nothing in the template names it.
 pub(crate) fn changes(base: &Snapshot, last: &Snapshot, now: &Snapshot, added: usize) -> Vec<Value> {
     let mut out = Vec::new();
@@ -160,6 +235,10 @@ pub(crate) fn changes(base: &Snapshot, last: &Snapshot, now: &Snapshot, added: u
             Some(n) => {
                 if n.bounds.iter().zip(&l.bounds).any(|(x, y)| (x - y).abs() > 0.01) || n.page != l.page {
                     out.push(json!({"kind": "frame", "sourceId": id, "frameKind": b.kind, "name": b.name, "story": b.story, "from": frame_json(b), "to": frame_json(n)}));
+                }
+                if n.inset != l.inset {
+                    out.push(json!({"kind": "inset", "sourceId": id, "story": b.story, "name": b.name, "from": frame_json(b),
+                        "insetFrom": b.inset.map(|v| v.map(round)), "insetTo": n.inset.map(|v| v.map(round))}));
                 }
                 if n.graphic != l.graphic {
                     let replaced = n.graphic.map(|g| g.0) != b.graphic.map(|g| g.0);
@@ -201,8 +280,8 @@ pub(crate) fn changes(base: &Snapshot, last: &Snapshot, now: &Snapshot, added: u
         if l.spacing != n.spacing && b.spacing.len() == n.spacing.len() {
             for (i, (bs, ns)) in b.spacing.iter().zip(&n.spacing).enumerate() {
                 if l.spacing.get(i) != Some(ns) {
-                    out.push(json!({"kind": "spacing", "story": id, "paragraph": i, "text": n.paragraphs.get(i),
-                        "from": {"spaceBefore": bs[0], "spaceAfter": bs[1]}, "to": {"spaceBefore": ns[0], "spaceAfter": ns[1]}}));
+                    out.push(json!({"kind": "spacing", "story": id, "paragraph": i, "text": b.paragraphs.get(i),
+                        "from": spacing_json(bs), "to": spacing_json(ns), "frames": frames_of(now, id)}));
                 }
             }
         }
@@ -397,6 +476,41 @@ mod tests {
         assert_eq!(c[0]["before"], c[0]["after"]);
         assert_eq!(c[0]["reverted"], true);
         let _ = &mut s;
+    }
+
+    #[test]
+    fn spacing_and_insets_are_reported_as_they_print() {
+        let mut s = session();
+        let base = snapshot(&s.doc().unwrap().doc);
+        let sp = &base.stories["sCopy"].spacing[1];
+        assert_eq!((sp.space_before, sp.space_after, sp.leading, sp.tracking), (0.0, 0.0, None, Some(0.0)), "{sp:?}");
+        assert_eq!(sp.size, [12.0, 12.0]);
+        let sid = *s.doc().unwrap().doc.stories.keys().next().unwrap();
+        let text = s.doc().unwrap().doc.stories[&sid].text.clone();
+        let at = text.find("Call").unwrap();
+        s.execute("text.select", &json!({"story": sid.0, "anchor": at, "focus": text.len()})).unwrap();
+        s.execute("type.para", &json!({"attrs": {"spaceBefore": 6, "spaceAfter": 3}})).unwrap();
+        s.execute("type.char", &json!({"attrs": {"leading": {"kind": "points", "value": 16}, "tracking": -10}})).unwrap();
+        s.execute("text.exitToFrame", &json!({})).ok();
+        let p = resolve(&s.doc().unwrap().doc, &json!({"sourceIds": ["tCopy"], "inset": [4, 6, 4, 6]})).unwrap();
+        s.execute("object.textFrameOptions", &p).unwrap();
+        let now = snapshot(&s.doc().unwrap().doc);
+        let c = changes(&base, &base, &now, 0);
+        let spacing: Vec<_> = c.iter().filter(|c| c["kind"] == "spacing").collect();
+        assert_eq!(spacing.len(), 1, "{c:?}");
+        assert_eq!(spacing[0]["paragraph"], 1);
+        assert_eq!(spacing[0]["text"], "Call us any time.");
+        assert_eq!(spacing[0]["from"]["spaceBefore"], 0.0);
+        assert_eq!(spacing[0]["to"]["spaceBefore"], 6.0);
+        assert_eq!(spacing[0]["to"]["spaceAfter"], 3.0);
+        assert_eq!(spacing[0]["to"]["leading"], 16.0);
+        assert_eq!(spacing[0]["to"]["tracking"], -10.0);
+        assert_eq!(spacing[0]["to"]["size"], json!([12.0, 12.0]));
+        let inset: Vec<_> = c.iter().filter(|c| c["kind"] == "inset").collect();
+        assert_eq!(inset.len(), 1, "{c:?}");
+        assert_eq!(inset[0]["sourceId"], "tCopy");
+        assert_eq!(inset[0]["insetTo"], json!([4.0, 6.0, 4.0, 6.0]));
+        assert_eq!(inset[0]["story"], "sCopy");
     }
 
     #[test]
