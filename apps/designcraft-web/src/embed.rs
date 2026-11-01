@@ -12,6 +12,9 @@
 //! - `{type: "designcraft:ready"}` once listening; `{type: "designcraft:opened", title, warnings}`;
 //! - `{type: "designcraft:edit", commands: [{command, params}], changes: [...]}` after each committed
 //!   edit (see [`crate::embed_core::changes`]): what it changed, by source id, from the document as opened;
+//! - `{type: "designcraft:asset", sourceId, name, mime, bytes: Uint8Array}` before an edit that put another
+//!   picture in a template frame (File › Place): the picture itself, for the parent to keep;
+//! - `{type: "designcraft:selection", items: [{sourceId, kind, name}]}` when the selection changes;
 //! - `{type: "designcraft:applied", results: [...]}`, and `{type: "designcraft:error", message}`.
 
 use std::cell::RefCell;
@@ -23,7 +26,7 @@ use designcraft_ui_egui::DesignApp;
 use serde_json::{Value, json};
 use wasm_bindgen::JsCast as _;
 
-use crate::embed_core::{Snapshot, changes, commands, resolve, snapshot, unkeyed};
+use crate::embed_core::{Snapshot, asset_of, changes, commands, resolve, selection, snapshot, unkeyed};
 
 pub(crate) enum Inbound {
     Open { name: String, bytes: Vec<u8> },
@@ -40,6 +43,7 @@ pub(crate) struct Embed {
     base: Snapshot,
     last: Snapshot,
     journal: usize,
+    selected: Vec<designcraft_doc::ItemId>,
 }
 
 fn parent() -> Option<web_sys::Window> {
@@ -57,6 +61,23 @@ pub(crate) fn post(msg: &Value) {
     let Ok(v) = js_sys::JSON::parse(&msg.to_string()) else { return };
     if let Err(e) = p.post_message(&v, &origin()) {
         log::warn!("embed: couldn't post to the parent: {e:?}");
+    }
+}
+
+/// Posts a picture's bytes to the parent (a structured clone: no JSON for megabytes).
+fn post_asset(source_id: &str, a: &designcraft_doc::Asset) {
+    let Some(p) = parent() else { return };
+    let msg = js_sys::Object::new();
+    let set = |k: &str, v: &wasm_bindgen::JsValue| {
+        let _ = js_sys::Reflect::set(&msg, &wasm_bindgen::JsValue::from_str(k), v);
+    };
+    set("type", &"designcraft:asset".into());
+    set("sourceId", &source_id.into());
+    set("name", &a.name.as_str().into());
+    set("mime", &a.mime.as_str().into());
+    set("bytes", &js_sys::Uint8Array::from(a.data.as_slice()).into());
+    if let Err(e) = p.post_message(&msg, &origin()) {
+        log::warn!("embed: couldn't post a picture to the parent: {e:?}");
     }
 }
 
@@ -115,7 +136,7 @@ pub(crate) fn listen(ctx: egui::Context) -> Result<Embed, wasm_bindgen::JsValue>
     window.add_event_listener_with_callback("message", cb.as_ref().unchecked_ref())?;
     cb.forget();
     post(&json!({"type": "designcraft:ready"}));
-    Ok(Embed { queue, doc: None, base: Snapshot::default(), last: Snapshot::default(), journal: 0 })
+    Ok(Embed { queue, doc: None, base: Snapshot::default(), last: Snapshot::default(), journal: 0, selected: Vec::new() })
 }
 
 impl Embed {
@@ -157,6 +178,17 @@ impl Embed {
             }
         }
         self.report(app);
+        self.tell_selection(app);
+    }
+
+    /// Tells the parent what is selected, by source id, when it changes.
+    fn tell_selection(&mut self, app: &DesignApp) {
+        let Ok(st) = app.session.doc() else { return };
+        if st.selection.items == self.selected {
+            return;
+        }
+        self.selected = st.selection.items.clone();
+        post(&json!({"type": "designcraft:selection", "items": selection(&st.doc, &self.selected)}));
     }
 
     fn reset(&mut self, app: &DesignApp) {
@@ -185,6 +217,13 @@ impl Embed {
         self.journal = journal.len();
         self.doc = Some((st.uid, st.doc.clone()));
         self.last = now;
+        // A picture placed into a template frame: its bytes first, so the parent has them when the edit comes.
+        for c in found.iter().filter(|c| c["kind"] == "picture" && c["swapped"] == true) {
+            let Some(sid) = c["sourceId"].as_str() else { continue };
+            if let Some(a) = asset_of(&st.doc, sid) {
+                post_asset(sid, &a);
+            }
+        }
         if !found.is_empty() {
             post(&json!({"type": "designcraft:edit", "commands": sent, "changes": found}));
         }

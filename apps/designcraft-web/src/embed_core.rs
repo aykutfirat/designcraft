@@ -23,6 +23,9 @@ pub(crate) struct FrameState {
     pub name: String,
     /// The graphic shown, by asset id, and the graphic's place inside its frame.
     pub graphic: Option<(u64, [f64; 6])>,
+    /// Where the graphic sits in its frame: its box as fractions of the frame's own box (x, y, w, h), so a
+    /// crop or fit is kept whatever the frame's size and place.
+    pub place: Option<[f64; 4]>,
     pub story: Option<String>,
     /// A text frame's inset spacing: top, left, bottom, right.
     pub inset: Option<[f64; 4]>,
@@ -85,9 +88,9 @@ pub(crate) fn snapshot(d: &Document) -> Snapshot {
             let cx = (b.x0 + b.x1) / 2.0;
             let Some((pi, page)) = sp.pages.iter().enumerate().find(|(_, p)| p.x <= cx && cx <= p.x + p.width) else { continue };
             let abs = d.first_page_of_spread(si).saturating_add(pi);
-            let graphic = match &it.content {
-                Content::Graphic(g) => Some((g.asset.0, g.xf.as_coeffs())),
-                _ => None,
+            let (graphic, place) = match &it.content {
+                Content::Graphic(g) => (Some((g.asset.0, g.xf.as_coeffs())), place_of(it, g)),
+                _ => (None, None),
             };
             let (story, inset) = match &it.content {
                 Content::Text(t) => (d.story(t.story).map(|s| s.source_id.clone()).filter(|s| !s.is_empty()), Some(t.options.inset)),
@@ -100,6 +103,7 @@ pub(crate) fn snapshot(d: &Document) -> Snapshot {
                 kind: kind_of(it),
                 name: it.name.clone(),
                 graphic,
+                place,
                 story,
                 inset,
             };
@@ -195,6 +199,51 @@ fn spacing_json(s: &Spacing) -> Value {
         "autoLeading": s.auto_leading, "tracking": s.tracking.map(round), "size": s.size.map(round)})
 }
 
+/// A graphic's box in its frame, as fractions of the frame's own (inner) box.
+fn place_of(it: &Item, g: &designcraft_doc::Graphic) -> Option<[f64; 4]> {
+    let f = it.inner_bounds();
+    if f.width() <= 0.0 || f.height() <= 0.0 {
+        return None;
+    }
+    let r = g.xf.transform_rect_bbox(designcraft_doc::geom::Rect::new(0.0, 0.0, g.size.0, g.size.1));
+    Some([(r.x0 - f.x0) / f.width(), (r.y0 - f.y0) / f.height(), r.width() / f.width(), r.height() / f.height()])
+}
+
+fn place_json(p: Option<[f64; 4]>) -> Value {
+    p.map(|v| json!(v.map(|x| (x * 10000.0).round() / 10000.0))).unwrap_or(Value::Null)
+}
+
+/// The picture a frame shows: its file's name, type and pixel size (the bytes go in a message of their own).
+pub(crate) fn asset_of(d: &Document, source_id: &str) -> Option<std::sync::Arc<designcraft_doc::Asset>> {
+    let mut all = Vec::new();
+    for sp in d.spreads.iter() {
+        walk(&sp.items, &mut all, 0);
+    }
+    let mut hits = all.iter().filter(|i| i.source_id == source_id);
+    let it = hits.next()?;
+    if hits.next().is_some() {
+        return None;
+    }
+    match &it.content {
+        Content::Graphic(g) => d.assets.get(&g.asset).cloned(),
+        _ => None,
+    }
+}
+
+/// What is selected, by source id and kind (`[]`: nothing the template names).
+pub(crate) fn selection(d: &Document, items: &[designcraft_doc::ItemId]) -> Vec<Value> {
+    let mut all = Vec::new();
+    for sp in d.spreads.iter() {
+        walk(&sp.items, &mut all, 0);
+    }
+    items
+        .iter()
+        .filter_map(|id| all.iter().find(|i| i.id == *id))
+        .filter(|i| !i.source_id.is_empty())
+        .map(|i| json!({"sourceId": i.source_id, "kind": kind_of(i), "name": i.name}))
+        .collect()
+}
+
 fn kind_of(it: &Item) -> &'static str {
     match &it.content {
         Content::Text(_) => "text",
@@ -253,7 +302,10 @@ pub(crate) fn changes(base: &Snapshot, last: &Snapshot, now: &Snapshot, added: u
                 }
                 if n.graphic != l.graphic {
                     let replaced = n.graphic.map(|g| g.0) != b.graphic.map(|g| g.0);
-                    out.push(json!({"kind": "picture", "sourceId": id, "name": b.name, "replaced": replaced, "from": frame_json(b)}));
+                    // This edit put another graphic in the frame (not only moved the one there).
+                    let swapped = n.graphic.map(|g| g.0) != l.graphic.map(|g| g.0);
+                    out.push(json!({"kind": "picture", "sourceId": id, "name": b.name, "replaced": replaced, "swapped": swapped,
+                        "from": frame_json(b), "to": frame_json(n), "placeFrom": place_json(b.place), "place": place_json(n.place)}));
                 }
             }
         }
@@ -317,7 +369,7 @@ pub(crate) fn unkeyed(d: &Document) -> usize {
 }
 
 /// Rewrites a command's params from source ids to the document's own: `sourceId` → `id`,
-/// `sourceIds` → `ids`, `sourceStory` → `story`. An id the document doesn't have (once) is an error.
+/// `sourceIds` → `ids`, `sourceFrame` → `frame` (File › Place into a frame), `sourceStory` → `story`. An id the document doesn't have (once) is an error.
 pub(crate) fn resolve(d: &Document, params: &Value) -> Result<Value, String> {
     let Some(obj) = params.as_object() else { return Ok(params.clone()) };
     let mut out = obj.clone();
@@ -336,6 +388,10 @@ pub(crate) fn resolve(d: &Document, params: &Value) -> Result<Value, String> {
     if let Some(sid) = obj.get("sourceId").and_then(Value::as_str) {
         out.remove("sourceId");
         out.insert("id".into(), json!(item(sid)?));
+    }
+    if let Some(sid) = obj.get("sourceFrame").and_then(Value::as_str) {
+        out.remove("sourceFrame");
+        out.insert("frame".into(), json!(item(sid)?));
     }
     if let Some(list) = obj.get("sourceIds").and_then(Value::as_array) {
         out.remove("sourceIds");
@@ -536,6 +592,40 @@ mod tests {
         assert_eq!(c.len(), 1, "{c:?}");
         assert_eq!(c[0]["paragraph"], 0);
         assert_eq!(c[0]["to"]["leadingMixed"], true);
+    }
+
+    fn png() -> Vec<u8> {
+        designcraft_render::Rendered { width: 4, height: 2, pixels: vec![200u8; 4 * 2 * 4] }.to_png()
+    }
+
+    #[test]
+    fn a_picture_placed_into_a_frame_and_moved_in_it_is_reported_with_its_place() {
+        let mut s = session();
+        let base = snapshot(&s.doc().unwrap().doc);
+        assert_eq!(base.frames["rPhoto"].place, None, "an empty frame");
+        let b64 = designcraft_engine::cmd::base64_encode(&png());
+        let p = resolve(&s.doc().unwrap().doc, &json!({"sourceFrame": "rPhoto", "base64": b64, "name": "beach.png"})).unwrap();
+        s.execute("file.place", &p).unwrap();
+        let one = snapshot(&s.doc().unwrap().doc);
+        let c = changes(&base, &base, &one, 0);
+        let pic: Vec<_> = c.iter().filter(|c| c["kind"] == "picture").collect();
+        assert_eq!(pic.len(), 1, "{c:?}");
+        assert_eq!((pic[0]["replaced"].as_bool(), pic[0]["swapped"].as_bool()), (Some(true), Some(true)));
+        assert!(pic[0]["place"].is_array());
+        let a = asset_of(&s.doc().unwrap().doc, "rPhoto").unwrap();
+        assert_eq!((a.name.as_str(), a.pixels), ("beach.png", Some((4, 2))));
+        // The picture moved inside its frame: not swapped, a new place.
+        let id = s.doc().unwrap().doc.spreads[0].items.iter().find(|i| i.source_id == "rPhoto").unwrap().id;
+        assert_eq!(selection(&s.doc().unwrap().doc, &[id])[0]["kind"], "picture");
+        s.execute("object.fit", &json!({"ids": [id.0], "mode": "fitProportionally"})).unwrap();
+        let two = snapshot(&s.doc().unwrap().doc);
+        let c = changes(&base, &one, &two, 0);
+        let pic: Vec<_> = c.iter().filter(|c| c["kind"] == "picture").collect();
+        assert_eq!(pic.len(), 1, "{c:?}");
+        assert_eq!(pic[0]["swapped"], false);
+        let pl: Vec<f64> = pic[0]["place"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+        // The 2:1 picture shown whole in the 3:2 frame: as wide as it, less tall.
+        assert!((pl[2] - 1.0).abs() < 1e-3 && pl[3] < 1.0, "fits the frame: {pl:?}");
     }
 
     #[test]
