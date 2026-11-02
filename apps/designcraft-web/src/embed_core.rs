@@ -429,6 +429,19 @@ pub(crate) fn unkeyed(d: &Document) -> usize {
     all.iter().filter(|i| i.source_id.is_empty()).count()
 }
 
+/// The fonts a document uses that it doesn't have as set, from `font.list`: `[{family, style, resolvedFamily,
+/// resolvedStyle, characters}]` (a family missing, or only that style), what the text is drawn in instead.
+pub(crate) fn substituted(list: &Value) -> Value {
+    Value::Array(
+        list.as_array()
+            .into_iter()
+            .flatten()
+            .filter(|f| f["missing"] == true || f["styleMissing"] == true)
+            .map(|f| json!({"family": f["family"], "style": f["style"], "resolvedFamily": f["resolvedFamily"], "resolvedStyle": f["resolvedStyle"], "characters": f["characters"]}))
+            .collect(),
+    )
+}
+
 /// Rewrites a command's params from source ids to the document's own: `sourceId` → `id`,
 /// `sourceIds` → `ids`, `sourceFrame` → `frame` (File › Place into a frame), `sourceStory` → `story`. An id the document doesn't have (once) is an error.
 pub(crate) fn resolve(d: &Document, params: &Value) -> Result<Value, String> {
@@ -550,6 +563,32 @@ mod tests {
         let b64 = designcraft_engine::cmd::base64_encode(&idml());
         s.execute("file.openBytes", &json!({"name": "guide.idml", "base64": b64})).unwrap();
         s
+    }
+
+    #[test]
+    fn fonts_the_document_lacks_are_reported_with_what_draws_them() {
+        let list = json!([
+            {"family": "Avenir", "style": "Book Oblique", "missing": false, "styleMissing": true, "resolvedFamily": "Avenir", "resolvedStyle": "Light Oblique", "characters": 44, "source": "added"},
+            {"family": "Avenir", "style": "Black", "missing": false, "styleMissing": false, "resolvedFamily": "Avenir", "resolvedStyle": "Black", "characters": 9, "source": "added"},
+            {"family": "Nonexistent Sans", "style": "Bold", "missing": true, "styleMissing": false, "resolvedFamily": "Source Sans 3", "resolvedStyle": "Bold", "characters": 3, "source": null},
+        ]);
+        let out = substituted(&list);
+        let names: Vec<_> = out
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| {
+                format!(
+                    "{} {} → {} {}",
+                    f["family"].as_str().unwrap(),
+                    f["style"].as_str().unwrap(),
+                    f["resolvedFamily"].as_str().unwrap(),
+                    f["resolvedStyle"].as_str().unwrap()
+                )
+            })
+            .collect();
+        assert_eq!(names, ["Avenir Book Oblique → Avenir Light Oblique", "Nonexistent Sans Bold → Source Sans 3 Bold"]);
+        assert_eq!(substituted(&json!([])), json!([]));
     }
 
     #[test]

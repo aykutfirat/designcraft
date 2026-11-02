@@ -9,7 +9,9 @@
 //!   objects by the ids the document was imported with (`sourceId`, `sourceIds`, `sourceStory`).
 //!
 //! To the parent:
-//! - `{type: "designcraft:ready"}` once listening; `{type: "designcraft:opened", title, warnings}`;
+//! - `{type: "designcraft:ready"}` once listening; `{type: "designcraft:opened", title, warnings, fonts}`, `fonts` the
+//!   document's fonts it doesn't have as set (see [`crate::embed_core::substituted`]), reported instead of opening
+//!   Find/Replace Font;
 //! - `{type: "designcraft:edit", commands: [{command, params}], changes: [...]}` after each committed
 //!   edit (see [`crate::embed_core::changes`]): what it changed, by source id, from the document as opened;
 //! - `{type: "designcraft:asset", sourceId, name, mime, bytes: Uint8Array}` before an edit that put another
@@ -30,7 +32,7 @@ use designcraft_ui_egui::DesignApp;
 use serde_json::{Value, json};
 use wasm_bindgen::JsCast as _;
 
-use crate::embed_core::{Snapshot, asset_of, changes, commands, made, palette, resolve, selection, snapshot};
+use crate::embed_core::{Snapshot, asset_of, changes, commands, made, palette, resolve, selection, snapshot, substituted};
 
 pub(crate) enum Inbound {
     Open { name: String, bytes: Vec<u8> },
@@ -164,8 +166,14 @@ impl Embed {
                     match app.run("file.openBytes", json!({"name": name, "base64": b64})) {
                         Ok(r) => {
                             self.reset(app);
+                            // The parent supplies the document's fonts and says which it lacks (a person in the
+                            // embedded editor can't add fonts): no Find/Replace Font on opening.
+                            if app.ui.dialog.as_ref().is_some_and(|d| d.id == "findFont") {
+                                app.ui.dialog = None;
+                            }
+                            let fonts = app.session.execute("font.list", &json!({})).map(|l| substituted(&l)).unwrap_or_default();
                             let title = app.session.doc().map(|d| d.title()).unwrap_or_default();
-                            post(&json!({"type": "designcraft:opened", "title": title, "warnings": r.get("warnings"),
+                            post(&json!({"type": "designcraft:opened", "title": title, "warnings": r.get("warnings"), "fonts": fonts,
                                 "frames": self.base.frames.len(), "stories": self.base.stories.len(),
                                 "palette": app.session.doc().map(|d| palette(&d.doc)).unwrap_or(Value::Null)}));
                         }
