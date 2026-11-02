@@ -132,7 +132,13 @@ pub struct FontFace {
     /// The font menu group and native family name, read on first use.
     group: std::sync::OnceLock<(FontGroup, Option<String>)>,
     family_aliases: Vec<String>,
+    /// Style names the face also answers to: its localized typographic style names, and its legacy
+    /// subfamily names (name ID 2) only when its legacy family is its typographic family. A
+    /// "Avenir Black" face is "Regular" only in its legacy family "Avenir Black", never in "Avenir".
     style_aliases: Vec<String>,
+    /// The legacy (name IDs 1 and 2, the RIBBI names) family and style the face is known by in each
+    /// language, e.g. ("Avenir Black", "Regular").
+    legacy_names: Vec<(String, String)>,
     /// Format, class and PANOSE numbers (the font menus), read on first use.
     kind: std::sync::OnceLock<crate::kind::FaceKind>,
     /// The PostScript name, read on first use.
@@ -640,6 +646,54 @@ fn aliases(font: &skrifa::FontRef<'_>, ids: &[StringId]) -> Vec<String> {
     names
 }
 
+/// The legacy family and style names (name IDs 1 and 2) of each language the font names its legacy
+/// family in. A missing subfamily is "Regular".
+fn legacy_names(font: &skrifa::FontRef<'_>) -> Vec<(String, String)> {
+    use skrifa::raw::TableProvider;
+    let Ok(table) = font.name() else { return Vec::new() };
+    let data = table.string_data();
+    let records = table.name_record();
+    let text = |r: &skrifa::raw::tables::name::NameRecord| r.string(data).ok().map(|s| s.to_string()).filter(|s| !s.trim().is_empty());
+    let mut names: Vec<(String, String)> = records
+        .iter()
+        .take(256)
+        .filter(|r| r.name_id() == StringId::FAMILY_NAME)
+        .filter_map(|family| {
+            let style = records
+                .iter()
+                .take(256)
+                .find(|r| {
+                    r.name_id() == StringId::SUBFAMILY_NAME
+                        && r.platform_id() == family.platform_id()
+                        && r.encoding_id() == family.encoding_id()
+                        && r.language_id() == family.language_id()
+                })
+                .and_then(text);
+            Some((text(family)?, style.unwrap_or_else(|| "Regular".into())))
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// The style names a face answers to besides its own (see [`FontFace::style_aliases`]): its
+/// localized typographic style names, and the legacy subfamily names whose legacy family is one of
+/// its typographic family names (all of them when it has no typographic family name).
+fn style_aliases(font: &skrifa::FontRef<'_>, legacy: &[(String, String)]) -> Vec<String> {
+    let typographic = aliases(font, &[StringId::TYPOGRAPHIC_FAMILY_NAME]);
+    let mut names = aliases(font, &[StringId::TYPOGRAPHIC_SUBFAMILY_NAME]);
+    names.extend(
+        legacy
+            .iter()
+            .filter(|(family, _)| typographic.is_empty() || typographic.iter().any(|t| t.eq_ignore_ascii_case(family)))
+            .map(|(_, style)| style.clone()),
+    );
+    names.sort();
+    names.dedup();
+    names
+}
+
 fn name(font: &skrifa::FontRef<'_>, ids: &[StringId]) -> Option<String> {
     ids.iter().find_map(|id| font.localized_strings(*id).english_or_first().map(|s| s.to_string()).filter(|s| !s.is_empty()))
 }
@@ -913,7 +967,8 @@ fn make_face(bytes: FontBytes, source: FontSource, index: u32, family: String, s
         .or(axis(b"slnt").map(|v| v.abs() > 0.1))
         .unwrap_or(!matches!(a.style, skrifa::attribute::Style::Normal) || style_italic(&style));
     let family_aliases = aliases(&f, &[StringId::TYPOGRAPHIC_FAMILY_NAME, StringId::FAMILY_NAME]);
-    let style_aliases = aliases(&f, &[StringId::TYPOGRAPHIC_SUBFAMILY_NAME, StringId::SUBFAMILY_NAME]);
+    let legacy_names = legacy_names(&f);
+    let style_aliases = style_aliases(&f, &legacy_names);
     Some(FontFace {
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         family,
@@ -945,6 +1000,7 @@ fn make_face(bytes: FontBytes, source: FontSource, index: u32, family: String, s
         em: std::sync::OnceLock::new(),
         family_aliases,
         style_aliases,
+        legacy_names,
         icf: std::sync::OnceLock::new(),
         group: std::sync::OnceLock::new(),
         kind: std::sync::OnceLock::new(),
@@ -1058,6 +1114,41 @@ fn style_weight(style: &str) -> f32 {
         ("heavy", 900.0),
     ];
     TABLE.iter().find(|(k, _)| s.contains(k)).map(|(_, w)| *w).unwrap_or(400.0)
+}
+
+/// The names of a family's plain upright 400-weight face, in order of preference: when a family
+/// has no face of the requested one of these names, any of them names that face.
+const REGULAR_NAMES: [&str; 4] = ["regular", "roman", "normal", "book"];
+
+/// Where `style` stands among [`REGULAR_NAMES`] (their count for any other style).
+fn regular_rank(style: &str) -> usize {
+    let n = norm(style);
+    REGULAR_NAMES.iter().position(|r| *r == n).unwrap_or(REGULAR_NAMES.len())
+}
+
+/// How far a face of weight `have` is from the requested weight `want`, as CSS font matching
+/// orders weights (lower is closer): asked for 400 to 500, the heavier weights up to 500 first,
+/// then the lighter ones, then those above 500; asked for less than 400, the lighter weights
+/// first; asked for more than 500, the heavier weights first.
+fn weight_distance(want: f32, have: f32) -> (u8, f32) {
+    let d = (have - want).abs();
+    if d < 0.5 {
+        return (0, 0.0);
+    }
+    let preferred = if want < 400.0 {
+        have < want
+    } else if want <= 500.0 {
+        have > want && have <= 500.0
+    } else {
+        have > want
+    };
+    if preferred {
+        (1, d)
+    } else if (400.0..=500.0).contains(&want) && have < want {
+        (2, d)
+    } else {
+        (3, d)
+    }
 }
 
 fn style_italic(style: &str) -> bool {
@@ -1639,6 +1730,9 @@ impl ScopedFonts<'_> {
         let face = self.face(family, style);
         norm(&face.style) == norm(style)
             || (face.coords.is_empty() && face.style_aliases.iter().any(|alias| norm(alias) == norm(style)))
+            || (face.coords.is_empty() && face.legacy_names.iter().any(|(f, s)| f.trim().eq_ignore_ascii_case(family.trim()) && norm(s) == norm(style)))
+            // Regular, Roman, Normal and Book name the same face when the family has only one of them.
+            || (regular_rank(style) < REGULAR_NAMES.len() && regular_rank(&face.style) < REGULAR_NAMES.len() && !face.italic)
             // An optical-size face asked for by its WWS names.
             || face.wws.as_ref().is_some_and(|w| w.0.eq_ignore_ascii_case(family) && norm(&w.1) == norm(style))
     }
@@ -1822,7 +1916,7 @@ impl ScopedFonts<'_> {
             .canonical_family(family)
             .or_else(|| alternate_names(family).find_map(|f| self.canonical_family(f)))
             .unwrap_or_else(|| self.substitute_family(alternate_names(family).last().unwrap_or(family)));
-        if let Some(f) = self.find_or_load(&canonical, style) {
+        if let Some(f) = self.find_or_load(&canonical, family, style) {
             return f;
         }
         self.find(FALLBACK_FAMILY, style)
@@ -1831,13 +1925,13 @@ impl ScopedFonts<'_> {
             .unwrap_or_else(last_resort_face)
     }
 
-    fn find_or_load(&self, family: &str, style: &str) -> Option<Arc<FontFace>> {
-        if let Some(f) = self.find(family, style) {
+    fn find_or_load(&self, family: &str, asked: &str, style: &str) -> Option<Arc<FontFace>> {
+        if let Some(f) = self.find_as(family, asked, style) {
             return Some(f);
         }
         #[cfg(not(target_arch = "wasm32"))]
         if self.db.load_cataloged(family) {
-            return self.find(family, style);
+            return self.find_as(family, asked, style);
         }
         None
     }
@@ -1955,6 +2049,12 @@ impl ScopedFonts<'_> {
     }
 
     fn find(&self, family: &str, style: &str) -> Option<Arc<FontFace>> {
+        self.find_as(family, family, style)
+    }
+
+    /// [`ScopedFonts::find`] for a family `asked` for under another name (a legacy family name,
+    /// say) that resolved to the typographic `family`.
+    fn find_as(&self, family: &str, asked: &str, style: &str) -> Option<Arc<FontFace>> {
         if style.contains('{') {
             return self.instance(family, style);
         }
@@ -1976,22 +2076,37 @@ impl ScopedFonts<'_> {
         }
         let style_of = |f: &FontFace| -> String { norm(f.wws.as_ref().filter(|_| by_wws).map_or(&f.style, |w| &w.1)) };
         let ns = norm(style);
-        // A face's own style name first: another face's legacy subfamily ("Black" faces named
-        // "Regular" in their RIBBI family) or localized name must not shadow it.
+        let asked = asked.trim();
+        let legacy = |f: &&&Arc<FontFace>| {
+            f.coords.is_empty() && f.legacy_names.iter().any(|(lf, ls)| lf.trim().eq_ignore_ascii_case(asked) && norm(ls) == ns)
+        };
+        // Asked for by a legacy family name ("Avenir Black" / "Regular"): the face named so.
+        if !asked.eq_ignore_ascii_case(family)
+            && let Some(f) = cands.iter().find(legacy)
+        {
+            return Some((*f).clone());
+        }
+        // A face's own style name, then its legacy names in the family as asked, then its other
+        // style names. Another face's legacy subfamily (a "Black" face named "Regular" in its
+        // RIBBI family "… Black") never counts here: `style_aliases` leaves it out.
         if let Some(f) = cands
             .iter()
             .find(|f| style_of(f) == ns)
+            .or_else(|| cands.iter().find(legacy))
             .or_else(|| cands.iter().find(|f| f.coords.is_empty() && f.style_aliases.iter().any(|alias| norm(alias) == ns)))
         {
             return Some((*f).clone());
         }
+        // No face of that name: the closest by italic, then weight, as CSS font matching chooses
+        // (Regular, Roman, Normal and Book all ask for the upright 400 weight). Among equals, the
+        // plain names in [`REGULAR_NAMES`] order, then the shorter name.
         let (tw, ti) = (style_weight(style), style_italic(style));
         cands
             .iter()
             .min_by(|a, b| {
-                let sa = (a.weight - tw).abs() + if a.italic != ti { 1000.0 } else { 0.0 };
-                let sb = (b.weight - tw).abs() + if b.italic != ti { 1000.0 } else { 0.0 };
-                sa.total_cmp(&sb)
+                let key = |f: &FontFace| (f.italic != ti, weight_distance(tw, f.weight), regular_rank(&style_of(f)), style_of(f).len());
+                let (ka, kb) = (key(a), key(b));
+                ka.0.cmp(&kb.0).then(ka.1.0.cmp(&kb.1.0)).then(ka.1.1.total_cmp(&kb.1.1)).then(ka.2.cmp(&kb.2)).then(ka.3.cmp(&kb.3))
             })
             .map(|f| (*f).clone())
     }

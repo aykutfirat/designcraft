@@ -644,6 +644,67 @@ mod resolution_tests {
     }
 
     #[test]
+    fn a_missing_regular_is_the_family_s_upright_400_face_not_a_legacy_regular() {
+        // A static family whose faces each name a legacy (RIBBI) family "Test Sans <Weight>" with
+        // subfamily "Regular", and none of which is styled Regular: "Regular" is the upright 400
+        // face (here "Book"), as CSS matching and InDesign choose, not whichever face's legacy
+        // subfamily says "Regular".
+        let face = |legacy: &str, sub: &str, style: &str, weight: u16| {
+            let bytes = testing::font_with("Test Sans", &['A']).unwrap();
+            let bytes = testing::with_names(
+                &bytes,
+                &[(3, 1, 0x409, 1, legacy), (3, 1, 0x409, 2, sub), (3, 1, 0x409, 16, "Test Sans"), (3, 1, 0x409, 17, style)],
+            )
+            .unwrap();
+            testing::with_table_u16(bytes, b"OS/2", 4, weight).unwrap()
+        };
+        let db = FontDb::with_font_dirs(Vec::new());
+        db.add_font(face("Test Sans Black", "Regular", "Black", 800));
+        db.add_font(face("Test Sans Heavy", "Regular", "Heavy", 900));
+        db.add_font(face("Test Sans Light", "Oblique", "Light Oblique", 300));
+        db.add_font(face("TestSansBook", "Regular", "Book", 400));
+        let scope = db.scoped(0);
+        for regular in ["Regular", "Roman", "Normal", "Book", "Regular "] {
+            assert_eq!(scope.face("Test Sans", regular).style, "Book", "{regular}");
+            assert!(scope.has_style("Test Sans", regular), "{regular}");
+        }
+        // Exact names and the legacy names, asked for as such, keep their faces.
+        assert_eq!(scope.face("Test Sans", "Black").style, "Black");
+        assert_eq!(scope.face("Test Sans", "Light Oblique").style, "Light Oblique");
+        assert_eq!(scope.face("Test Sans Black", "Regular").style, "Black");
+        assert!(scope.has_style("Test Sans Black", "Regular"));
+        assert_eq!(scope.face("Test Sans Light", "Oblique").style, "Light Oblique");
+        assert_eq!(scope.face("TestSansBook", "Regular").style, "Book");
+        // Missing styles: the closest by italic, then by weight the CSS way.
+        assert_eq!(scope.face("Test Sans", "Italic").style, "Light Oblique");
+        assert_eq!(scope.face("Test Sans", "Bold").style, "Black");
+        assert_eq!(scope.face("Test Sans", "Light").style, "Book");
+        assert!(!scope.has_style("Test Sans", "Bold"));
+    }
+
+    #[test]
+    fn missing_weights_are_matched_the_css_way() {
+        let face = |style: &str, weight: u16| {
+            let bytes = testing::with_names(
+                &testing::font_with("Weight Sans", &['A']).unwrap(),
+                &[(3, 1, 0x409, 1, "Weight Sans"), (3, 1, 0x409, 2, "Regular"), (3, 1, 0x409, 16, "Weight Sans"), (3, 1, 0x409, 17, style)],
+            )
+            .unwrap();
+            testing::with_table_u16(bytes, b"OS/2", 4, weight).unwrap()
+        };
+        let db = FontDb::with_font_dirs(Vec::new());
+        for (style, weight) in [("Thin", 100), ("Light", 300), ("Medium", 500), ("Bold", 700), ("Black", 900)] {
+            db.add_font(face(style, weight));
+        }
+        let scope = db.scoped(0);
+        // 400 asked: 500 before the lighter weights.
+        assert_eq!(scope.face("Weight Sans", "Book").style, "Medium");
+        // 600 asked: heavier first; 200 asked: lighter first.
+        assert_eq!(scope.face("Weight Sans", "Semibold").style, "Bold");
+        assert_eq!(scope.face("Weight Sans", "Extra Light").style, "Thin");
+    }
+
+    #[test]
     fn known_substitution_preserves_missing_original_status() {
         let db = FontDb::with_font_dirs(Vec::new());
         db.add_font(testing::font_with("Carlito", &['A']).unwrap());
