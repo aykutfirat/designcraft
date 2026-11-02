@@ -135,7 +135,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Place…",
             ["File"],
             Some("Cmd+D"),
-            "{path?|base64?, name?, frame?: id (place into), spread?, x?, y?, width?: finite number > 0 (null: absent), height? (video/audio), pdfPage?: n (1-based, Image Import Options), pdfCrop?: crop|art|trim|bleed|media|contentVisible|contentAll (the box the graphic shows; `width` is the whole page's), loadCursor? (with no frame to fill and no x/y, an image loads into the place cursor, as File › Place), layoutPage?: n (IDML / .designcraft: that page's objects as a group), page?, rect?: [x0,y0,x1,y1] (text: a new frame there), autoflow? (threads one frame per page column from the first frame on, adding pages until the text fits), removeStyles?, styleMap?: {imported name: document style}, styleConflicts?: useExisting|redefine|autoRename, link? (keep the file linked in the Links panel; default: the linkTextFiles preference)} — places an image into `frame` when given; otherwise any explicit x/y/spread/width creates a new frame; otherwise uses the selected empty or graphic frame, or creates a new frame; text files (.txt, .docx, .rtf, .md) and Excel workbooks (.xlsx, as a table) go into the insertion point, the selected frame or a new frame on `page`/`rect`",
+            "{path?|base64?, name?, frame?: id (place into), fillBox?: [x0,y0,x1,y1] (fractions of the graphic that fill `frame`, centred), keepFlip? (keep the mirroring of the picture `frame` showed), spread?, x?, y?, width?: finite number > 0 (null: absent), height? (video/audio), pdfPage?: n (1-based, Image Import Options), pdfCrop?: crop|art|trim|bleed|media|contentVisible|contentAll (the box the graphic shows; `width` is the whole page's), loadCursor? (with no frame to fill and no x/y, an image loads into the place cursor, as File › Place), layoutPage?: n (IDML / .designcraft: that page's objects as a group), page?, rect?: [x0,y0,x1,y1] (text: a new frame there), autoflow? (threads one frame per page column from the first frame on, adding pages until the text fits), removeStyles?, styleMap?: {imported name: document style}, styleConflicts?: useExisting|redefine|autoRename, link? (keep the file linked in the Links panel; default: the linkTextFiles preference)} — places an image into `frame` when given; otherwise any explicit x/y/spread/width creates a new frame; otherwise uses the selected empty or graphic frame, or creates a new frame; text files (.txt, .docx, .rtf, .md) and Excel workbooks (.xlsx, as a table) go into the insertion point, the selected frame or a new frame on `page`/`rect`",
             has_doc,
             file_place
         ),
@@ -676,6 +676,20 @@ fn file_place(s: &mut Session, p: &Value) -> Result<Value> {
         let st = s.active()?;
         st.selection.items.iter().copied().find(|i| st.doc.item(*i).is_some_and(|it| matches!(it.content, Content::Unassigned | Content::Graphic(_))))
     });
+    // Into a frame: `fillBox` [x0, y0, x1, y1], the part of the graphic (fractions of its box) that fills the frame
+    // (a picture with a border or margin of its own); `keepFlip` keeps the mirroring of the picture it replaces.
+    let fill_box = match p.get("fillBox") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(a)) if a.len() == 4 && a.iter().all(|v| v.as_f64().is_some_and(f64::is_finite)) => {
+            let b = [0, 1, 2, 3].map(|i| a[i].as_f64().unwrap_or(0.0));
+            if b[0] < 0.0 || b[1] < 0.0 || b[2] > 1.0 || b[3] > 1.0 || b[2] - b[0] < 0.05 || b[3] - b[1] < 0.05 {
+                return Err(bad("file.place", "`fillBox` is [x0, y0, x1, y1], fractions of the graphic, at least 0.05 wide and high"));
+            }
+            Some(b)
+        }
+        Some(v) => return Err(bad("file.place", format!("bad `fillBox`: {v} ([x0, y0, x1, y1])"))),
+    };
+    let keep_flip = p.get("keepFlip").and_then(Value::as_bool) == Some(true);
     let spread = super::spread_param(p, "file.place")?;
     let lid = s.doc()?.active_layer;
     let px = p.get("x").and_then(Value::as_f64);
@@ -697,10 +711,22 @@ fn file_place(s: &mut Session, p: &Value) -> Result<Value> {
         let id = if let Some(fid) = target_frame {
             let it = d.item_mut(fid).ok_or(designcraft_doc::DocError::NoItem(fid))?;
             let r = it.inner_bounds();
-            // Fill the frame proportionally once. Auto-Fit stays off, so resizing the frame crops.
-            let k = (r.width() / bw).max(r.height() / bh);
-            let (gw, gh) = (bw * k, bh * k);
-            let xf = Affine::translate((r.x0 + (r.width() - gw) / 2.0, r.y0 + (r.height() - gh) / 2.0)) * Affine::scale(k);
+            // Fill the frame proportionally once (with `fillBox`, by that part of the graphic, centred). Auto-Fit
+            // stays off, so resizing the frame crops.
+            let [x0, y0, x1, y1] = fill_box.unwrap_or([0.0, 0.0, 1.0, 1.0]);
+            let (cw, ch) = (bw * (x1 - x0), bh * (y1 - y0));
+            let k = (r.width() / cw).max(r.height() / ch);
+            let c = r.center();
+            let mut xf = Affine::translate((c.x - (x0 * bw + cw / 2.0) * k, c.y - (y0 * bh + ch / 2.0) * k)) * Affine::scale(k);
+            // `keepFlip`: the picture the frame showed was mirrored (a flipped frame showing its picture the right
+            // way round): the new one is mirrored the same way, about the frame's centre.
+            if keep_flip && let Content::Graphic(old) = &it.content {
+                let [a, _, _, dd, _, _] = old.xf.as_coeffs();
+                let (sx, sy) = (if a < 0.0 { -1.0 } else { 1.0 }, if dd < 0.0 { -1.0 } else { 1.0 });
+                if sx < 0.0 || sy < 0.0 {
+                    xf = Affine::translate((c.x, c.y)) * Affine::scale_non_uniform(sx, sy) * Affine::translate((-c.x, -c.y)) * xf;
+                }
+            }
             validate_placement((bw, bh), r, xf, "file.place")?;
             it.content = Content::Graphic(Graphic {
                 asset: aid,
@@ -1214,6 +1240,49 @@ mod image_place_tests {
         assert!(matches!(item.content, Content::Graphic(_)));
         assert!(matches!(document.item(ItemId(selected["id"].as_u64().unwrap())).unwrap().content, Content::Unassigned));
         assert_eq!(document.spreads[0].items.len(), 2);
+    }
+
+    /// `fillBox`: that part of the picture fills the frame, centred (a picture with a border of its own); `keepFlip`
+    /// mirrors the new picture as the one it replaces was.
+    #[test]
+    fn a_fill_box_fills_the_frame_and_keep_flip_keeps_the_mirroring() {
+        let image = image_file().unwrap();
+        let mut session = Session::new();
+        session.execute("file.new", &json!({})).unwrap();
+        let f = session.execute("frame.create", &json!({"rect": [100, 100, 300, 200]})).unwrap()["id"].as_u64().unwrap();
+        let shown = |s: &Session| {
+            let it = s.doc().unwrap().doc.item(ItemId(f)).unwrap().clone();
+            let Content::Graphic(g) = &it.content else { panic!("graphic") };
+            (g.xf, g.xf.transform_rect_bbox(Rect::new(0.0, 0.0, g.size.0, g.size.1)))
+        };
+        // The 40×20 picture's middle half (20×10) covers the 200×100 frame: ten times, the whole at 0,50 – 400,250.
+        session.execute("file.place", &json!({"path": image.path(), "frame": f, "fillBox": [0.25, 0.25, 0.75, 0.75]})).unwrap();
+        let (_, b) = shown(&session);
+        assert!((b.x0 - 0.0).abs() < 1e-6 && (b.y0 - 50.0).abs() < 1e-6 && (b.width() - 400.0).abs() < 1e-6, "{b:?}");
+        // Mirror it, then place again keeping the flip: mirrored about the frame's centre, in the same box.
+        session
+            .edit(|d, _| {
+                let it = d.item_mut(ItemId(f)).unwrap();
+                let c = it.inner_bounds().center();
+                if let Content::Graphic(g) = &mut it.content {
+                    g.xf = designcraft_geom::Affine::translate((c.x, c.y))
+                        * designcraft_geom::Affine::scale_non_uniform(-1.0, 1.0)
+                        * designcraft_geom::Affine::translate((-c.x, -c.y))
+                        * g.xf;
+                }
+                Ok(())
+            })
+            .unwrap();
+        session.execute("file.place", &json!({"path": image.path(), "frame": f, "fillBox": [0.25, 0.25, 0.75, 0.75], "keepFlip": true})).unwrap();
+        let (xf, b) = shown(&session);
+        assert!(xf.as_coeffs()[0] < 0.0, "kept the flip: {xf:?}");
+        assert!((b.x0 - 0.0).abs() < 1e-6 && (b.width() - 400.0).abs() < 1e-6, "{b:?}");
+        // Without it, a plain fill (the default), not mirrored.
+        session.execute("file.place", &json!({"path": image.path(), "frame": f})).unwrap();
+        let (xf, b) = shown(&session);
+        assert!(xf.as_coeffs()[0] > 0.0 && (b.x0 - 100.0).abs() < 1e-6 && (b.width() - 200.0).abs() < 1e-6, "{b:?}");
+        // A box outside the picture is refused.
+        assert!(session.execute("file.place", &json!({"path": image.path(), "frame": f, "fillBox": [0.5, 0.0, 1.2, 1.0]})).is_err());
     }
 
     fn assert_width_rejected(width: Value) -> std::result::Result<(), Box<dyn std::error::Error>> {
