@@ -820,7 +820,7 @@ fn breaks_from_positions(items: &[Item], ig: &[usize], glyphs: &[Glyph], chain: 
             }
             Kind::Glue | Kind::Box => (ig[b], false, false),
         };
-        let emergency = it.kind == Kind::Penalty && it.emergency;
+        let emergency = it.kind == Kind::Penalty && it.emergency && splits_a_word(glyphs, end);
         // Trim trailing spaces from the visible range; skip leading spaces of the next line.
         let mut vis_end = end;
         while vis_end > start && glyphs[vis_end - 1].is_space() {
@@ -842,6 +842,17 @@ fn breaks_from_positions(items: &[Item], ig: &[usize], glyphs: &[Glyph], chain: 
     let trailing_forced = glyphs.last().is_some_and(|g| g.ch == designcraft_doc::story::FORCED_LINE_BREAK);
     out.retain(|b| b.start < n || (b.start == n && trailing_forced));
     out
+}
+
+/// A break before glyph `at` falls inside a word: the glyphs on both sides are a word's, not a
+/// space (no-break spaces included), a tab, a right indent tab or another marker character.
+fn splits_a_word(glyphs: &[Glyph], at: usize) -> bool {
+    use designcraft_doc::story::{COLUMN_BREAK, EVEN_PAGE_BREAK, FRAME_BREAK, INDENT_HERE, ODD_PAGE_BREAK, PAGE_BREAK, RIGHT_INDENT_TAB};
+    let word = |g: &Glyph| {
+        !g.ch.is_whitespace()
+            && !matches!(g.ch, RIGHT_INDENT_TAB | INDENT_HERE | COLUMN_BREAK | FRAME_BREAK | PAGE_BREAK | ODD_PAGE_BREAK | EVEN_PAGE_BREAK)
+    };
+    at > 0 && glyphs.get(at - 1).is_some_and(word) && glyphs.get(at).is_some_and(word)
 }
 
 /// Where a line with no break opportunity before glyph `i` (a word wider than the measure) is
@@ -925,8 +936,9 @@ pub fn greedy(
                     }
                     Some((p, h)) => (p, h, false),
                     None => {
-                        emergency = true;
-                        (emergency_split(glyphs, start, i), false, false)
+                        let at = emergency_split(glyphs, start, i);
+                        emergency = splits_a_word(glyphs, at);
+                        (at, false, false)
                     }
                 });
                 break;

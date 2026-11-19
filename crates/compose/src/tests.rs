@@ -7497,6 +7497,35 @@ fn next_column_after_a_spanning_table_starts_under_the_table() {
     assert!(ft.lines.iter().filter(|l| l.para == 2).all(|l| l.column == 1));
 }
 
+/// A spanning table keeps its own space after (negative by default) in a multi-column frame: the
+/// text below starts on the same baseline as under the same table in a one-column frame.
+#[test]
+fn first_baseline_under_a_spanning_table_is_the_same_in_two_columns_as_in_one() {
+    let first_baseline = |columns: u32| {
+        let (mut d, sid, fid) = doc_with(&format!("\n{LOREM}"), Rect::new(0.0, 0.0, 540.0, 500.0), ParaAttrs::default());
+        d.item_mut(fid).unwrap().text_frame_mut().unwrap().options.columns = columns;
+        let st = d.story_mut(sid).unwrap();
+        st.insert_table(0, filled(4, 2, 1, 500.0));
+        st.paras[0].para.span_columns = Some(SpanColumns::Span(0));
+        d.check().unwrap();
+        let cs = compose_story(&d, sid, &ComposeOptions::default());
+        cs.frames[0].lines.iter().find(|l| l.para == 1).map(|l| l.baseline).unwrap()
+    };
+    let (one, two) = (first_baseline(1), first_baseline(2));
+    assert!((one - two).abs() < 0.01, "first baseline under the table: {one:.2} in one column, {two:.2} in two");
+}
+
+/// A spanning heading kept with the next paragraph, which starts in the next column: that column
+/// is under the heading, so the keep is honoured.
+#[test]
+fn keep_with_next_from_a_spanning_heading_holds_in_any_column_under_it() {
+    let (mut d, sid) = span_then_next_column(false);
+    d.story_mut(sid).unwrap().paras[0].para.keep_with_next = Some(2);
+    let cs = compose_story(&d, sid, &ComposeOptions::default());
+    assert_eq!(cs.frames[0].lines.iter().find(|l| l.para == 1).map(|l| l.column), Some(1));
+    assert!(cs.keep_violations.is_empty(), "{:?}", cs.keep_violations);
+}
+
 /// A word wider than its column is broken inside, with no hyphen: the lines it ends are marked so
 /// preflight can report it, under either composer; a line ended at a space is not.
 #[test]
@@ -7520,5 +7549,14 @@ fn lines_ending_inside_a_word_too_wide_for_the_column_are_marked() {
         let (d, sid, _) = doc_with("Visit the website today for more", Rect::new(0.0, 0.0, 80.0, 400.0), no_hyphens.clone());
         let cs = compose_story(&d, sid, &ComposeOptions::default());
         assert!(cs.frames[0].lines.len() > 1 && cs.frames[0].lines.iter().all(|l| !l.broken_word));
+
+        // A break at a right indent tab or a no-break space breaks no word.
+        for (text, width) in [("Medical\u{E006}12", 45.0), ("Medical\u{E006}12", 52.0), ("Medical\u{A0}12", 45.0), ("Medical\u{A0}12", 52.0)] {
+            let (d, sid, _) = doc_with(text, Rect::new(0.0, 0.0, width, 400.0), no_hyphens.clone());
+            let cs = compose_story(&d, sid, &ComposeOptions::default());
+            let lines = &cs.frames[0].lines;
+            let shown: Vec<&str> = lines.iter().map(|l| &text[l.range.clone()]).collect();
+            assert!(lines.iter().all(|l| !l.broken_word), "{composer:?} {text:?} at {width}: {shown:?}");
+        }
     }
 }

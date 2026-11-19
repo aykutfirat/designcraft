@@ -1030,8 +1030,10 @@ fn compose_with_db(doc: &Document, story: &Story, frames: &[FrameSpec], opts: &C
                     descent: l.descent,
                     reference: cur.last_reference,
                     aki_below: cur.aki_below,
-                    // The table's and the paragraph's space after, or the span's if larger.
-                    pending: cur.pending.max(pp.span_space_after),
+                    // The table's and the paragraph's space after, and the span's where it is
+                    // larger than the paragraph's (as for a spanning line of text); the table's own
+                    // space after, negative by default, stays.
+                    pending: cur.pending + (pp.span_space_after - pp.space_after).max(0.0),
                 };
                 cur.band = Band { para: pi + 1, line0: ft.lines.len(), above: Some(above), tail: None };
                 cur.pending = above.pending;
@@ -2140,9 +2142,13 @@ fn mark_keep_violations(doc: &Document, story: &Story, out: &mut ComposedStory) 
                 continue;
             }
         }
+        // A paragraph that spans the columns sits above all of them (its lines count as column 0):
+        // the next one is with it anywhere under it in the same frame.
+        let spans = matches!(pp.span_columns, SpanColumns::Span(n) if n != 1);
+        let apart = |c: &(usize, u32), end: &(usize, u32)| if spans { c.0 != end.0 } else { c != end };
         if pp.keep_with_next > 0
             && let (Some(end), Some(next)) = (v.last(), cols.get(&(pi + 1)))
-            && next.first().is_some_and(|(c, n)| *c != end.0 || (*n < pp.keep_with_next as usize && next.len() > 1))
+            && next.first().is_some_and(|(c, n)| apart(c, &end.0) || (*n < pp.keep_with_next as usize && next.len() > 1))
         {
             bad.push(KeepViolation { para: pi, reason: KeepReason::WithNext });
         }
