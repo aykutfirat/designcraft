@@ -318,6 +318,40 @@ pub struct ComposedStory {
     pub overset_at: Option<usize>,
     pub styles: Vec<RunStyle>,
     pub text_len: usize,
+    /// Paragraphs whose Keep Options the layout couldn't honour, in paragraph order (their lines
+    /// carry [`Line::keep_violation`]).
+    pub keep_violations: Vec<KeepViolation>,
+}
+
+/// A paragraph whose Keep Options couldn't be honoured (Highlight Keep Violations; preflight).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeepViolation {
+    /// Paragraph index in the story.
+    pub para: usize,
+    pub reason: KeepReason,
+}
+
+/// Which Keep Option was broken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeepReason {
+    /// Keep Lines Together › All Lines in Paragraph, split over columns or frames.
+    AllLines,
+    /// Keep Lines Together › At Start/End of Paragraph: fewer lines than asked at a column's foot
+    /// or head.
+    StartEndLines,
+    /// Keep with Next: separated from the next paragraph (or too few of its lines with it).
+    WithNext,
+}
+
+impl KeepReason {
+    /// The option's name as InDesign's Keep Options dialog shows it, camel-cased for commands.
+    pub fn name(self) -> &'static str {
+        match self {
+            KeepReason::AllLines => "keepAllLines",
+            KeepReason::StartEndLines => "keepStartEndLines",
+            KeepReason::WithNext => "keepWithNext",
+        }
+    }
 }
 
 impl ComposedStory {
@@ -2064,14 +2098,20 @@ fn mark_keep_violations(doc: &Document, story: &Story, out: &mut ComposedStory) 
             }
         }
     }
-    let mut bad: Vec<usize> = Vec::new();
+    let mut bad: Vec<KeepViolation> = Vec::new();
     for (&pi, v) in &cols {
         let Some(pf) = story.paras.get(pi) else { continue };
         let (pp, _) = doc.styles.resolve_para(pf);
-        if pp.keep_lines_together && v.len() > 1 {
-            let (first, last) = (v[0].1, v[v.len() - 1].1);
-            if pp.keep_all_lines || first < pp.keep_first.max(1) as usize || last < pp.keep_last.max(1) as usize {
-                bad.push(pi);
+        if pp.keep_lines_together
+            && let (Some(first), Some(last)) = (v.first(), v.last())
+            && v.len() > 1
+        {
+            if pp.keep_all_lines {
+                bad.push(KeepViolation { para: pi, reason: KeepReason::AllLines });
+                continue;
+            }
+            if first.1 < pp.keep_first.max(1) as usize || last.1 < pp.keep_last.max(1) as usize {
+                bad.push(KeepViolation { para: pi, reason: KeepReason::StartEndLines });
                 continue;
             }
         }
@@ -2079,19 +2119,21 @@ fn mark_keep_violations(doc: &Document, story: &Story, out: &mut ComposedStory) 
             && let (Some(end), Some(next)) = (v.last(), cols.get(&(pi + 1)))
             && next.first().is_some_and(|(c, n)| *c != end.0 || (*n < pp.keep_with_next as usize && next.len() > 1))
         {
-            bad.push(pi);
+            bad.push(KeepViolation { para: pi, reason: KeepReason::WithNext });
         }
     }
     if bad.is_empty() {
         return;
     }
+    bad.sort_by_key(|k| k.para);
     for ft in &mut out.frames {
         for l in &mut ft.lines {
-            if bad.contains(&l.para) {
+            if bad.iter().any(|k| k.para == l.para) {
                 l.keep_violation = true;
             }
         }
     }
+    out.keep_violations = bad;
 }
 
 /// Thickest column rule drawn (points).
