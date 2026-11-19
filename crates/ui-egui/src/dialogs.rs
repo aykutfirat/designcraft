@@ -6212,11 +6212,11 @@ struct TocRow {
 }
 
 fn toc_separator_shown(s: &str) -> String {
-    s.replace('\t', "^t").replace('\u{2003}', "^m").replace('\u{2002}', "^>")
+    s.replace('\t', "^t").replace(designcraft_doc::story::RIGHT_INDENT_TAB, "^y").replace('\u{2003}', "^m").replace('\u{2002}', "^>")
 }
 
 fn toc_separator_typed(s: &str) -> String {
-    s.replace("^t", "\t").replace("^m", "\u{2003}").replace("^>", "\u{2002}")
+    s.replace("^t", "\t").replace("^y", &designcraft_doc::story::RIGHT_INDENT_TAB.to_string()).replace("^m", "\u{2003}").replace("^>", "\u{2002}")
 }
 
 fn toc_rows(d: &Dialog) -> Vec<TocRow> {
