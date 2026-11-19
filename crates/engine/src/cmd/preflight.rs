@@ -33,11 +33,17 @@ pub struct Issue {
     /// Keep violations: the Keep Option broken (`keepWithNext`, `keepAllLines`, `keepStartEndLines`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<&'static str>,
+    /// Text in a table cell: the table (its id) anchored in `story`, and the cell's row and
+    /// column; `range` is then in the cell's text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub table: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cell: Option<[usize; 2]>,
 }
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![cmd!(query "preflight.run", "Preflight Document", ["Window", "Output", "Preflight"], None,
-        "{minPpi?: 150} → issues [{severity, kind, message, item?, page?, story?, para?, range?: [start, end] story bytes, reason?}]; kinds: overset, unplacedStory, keepViolation (reason keepWithNext|keepAllLines|keepStartEndLines), missingFont, missingFontStyle, missingGlyphs, missingLink, lowResolution, emptyText, rgbColor, unsupportedTypography", has_doc, run)]
+        "{minPpi?: 150} → issues [{severity, kind, message, item?, page?, story?, para?, range?: [start, end] story bytes, reason?, table?, cell?: [row, column] (range is then in the cell's text)}]; kinds: overset, unplacedStory, keepViolation (reason keepWithNext|keepAllLines|keepStartEndLines), brokenWord (a word wider than its column broken without a hyphen), missingFont, missingFontStyle, missingGlyphs, missingLink, lowResolution, emptyText, rgbColor, unsupportedTypography", has_doc, run)]
 }
 
 fn page_of(d: &Document, sr: SpreadRef, it: &Item, parent: Affine) -> Option<usize> {
@@ -164,7 +170,58 @@ fn keep_violations(s: &Session, story: &designcraft_doc::Story, cs: &ComposedSto
             para: Some(k.para),
             range: range.map(|r| [r.start, r.end]),
             reason: Some(k.reason.name()),
+            ..Default::default()
         });
+    }
+}
+
+/// A word too wide for its column, broken inside without a hyphen.
+struct BrokenWord {
+    frame: designcraft_doc::ItemId,
+    /// The table id and the cell (row, column) when the word is in a cell's text.
+    cell: Option<(u64, usize, usize)>,
+    para: usize,
+    range: std::ops::Range<usize>,
+    word: String,
+}
+
+/// The word around story byte `at` (a break inside it): from the space before to the space after.
+fn word_at(text: &str, at: usize) -> Option<std::ops::Range<usize>> {
+    let before = text.get(..at)?;
+    let after = text.get(at..)?;
+    let start = before.char_indices().rev().find(|(_, c)| c.is_whitespace()).map_or(0, |(i, c)| i + c.len_utf8());
+    let end = at + after.char_indices().find(|(_, c)| c.is_whitespace()).map_or(after.len(), |(i, _)| i);
+    Some(start..end)
+}
+
+/// Words broken by an emergency break in `cs` (whose text is `text`), cells' text included;
+/// each word once, however many lines it was broken over.
+fn broken_words(
+    cs: &ComposedStory,
+    text: &str,
+    owner: Option<designcraft_doc::ItemId>,
+    cell: Option<(u64, usize, usize)>,
+    depth: usize,
+    out: &mut Vec<BrokenWord>,
+) {
+    if depth > 16 {
+        return;
+    }
+    for f in &cs.frames {
+        let frame = owner.unwrap_or(f.frame);
+        for l in f.lines.iter().filter(|l| l.broken_word) {
+            let Some(range) = word_at(text, l.range.end) else { continue };
+            if out.iter().any(|w| w.cell == cell && w.range == range) {
+                continue;
+            }
+            let word = text.get(range.clone()).unwrap_or("").to_string();
+            out.push(BrokenWord { frame, cell, para: l.para, range, word });
+        }
+        for t in &f.tables {
+            for c in &t.cells {
+                broken_words(&c.text, &c.source, Some(frame), Some((t.table, c.row, c.col)), depth + 1, out);
+            }
+        }
     }
 }
 
@@ -200,6 +257,28 @@ pub fn check(s: &Session, min_ppi: f64) -> Vec<Issue> {
             });
         }
         keep_violations(s, story, &cs, &mut out);
+        let mut words = Vec::new();
+        broken_words(&cs, &story.text, None, None, 0, &mut words);
+        for w in words {
+            let location = overset_location(s, w.frame);
+            out.push(Issue {
+                severity: "warning",
+                kind: "brokenWord",
+                message: format!(
+                    "Word wider than its {}, broken without a hyphen: “{}”",
+                    if w.cell.is_some() { "cell" } else { "column" },
+                    quoted(&w.word)
+                ),
+                item: location.map(|(item, _)| item.0).or(Some(w.frame.0)),
+                page: location.and_then(|(_, page)| page),
+                story: Some(story.id.0),
+                para: Some(w.para),
+                range: Some([w.range.start, w.range.end]),
+                table: w.cell.map(|(t, _, _)| t),
+                cell: w.cell.map(|(_, r, c)| [r, c]),
+                ..Default::default()
+            });
+        }
     }
     // Nested note and cell text uses paragraph rules too.
     super::fonts::for_each_story(d, &mut |story| {
@@ -652,5 +731,66 @@ mod keep_violation_tests {
         assert_eq!(issues.len(), 1, "{issues:?}");
         assert_eq!(issues[0]["reason"], "keepStartEndLines");
         assert_eq!(issues[0]["para"], 0);
+    }
+}
+
+#[cfg(test)]
+mod broken_word_tests {
+    use serde_json::{Value, json};
+
+    use crate::Session;
+
+    fn broken(s: &mut Session) -> Vec<Value> {
+        let r = s.execute("preflight.run", &json!({})).unwrap();
+        r["issues"].as_array().unwrap().iter().filter(|i| i["kind"] == "brokenWord").cloned().collect()
+    }
+
+    const URL: &str = "www.examplecarrierwebsitemembers.com";
+
+    /// A web address wider than its 80 pt column printed in three pieces, no hyphen, and
+    /// preflight said nothing.
+    #[test]
+    fn a_word_wider_than_its_column_is_reported_once_with_its_range() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        let text = format!("Visit {URL} today.\nA second paragraph that fits.");
+        let r = s.execute("frame.create", &json!({"rect": [72, 72, 152, 400], "content": "text", "text": text, "caret": false})).unwrap();
+        // Hyphenated, the address breaks with hyphens: no fault.
+        assert!(broken(&mut s).is_empty());
+        s.execute("text.select", &json!({"story": r["story"], "anchor": 0, "focus": 0})).unwrap();
+        s.execute("type.para", &json!({"attrs": {"hyphenate": false}})).unwrap();
+        let issues = broken(&mut s);
+        assert_eq!(issues.len(), 1, "one word, however many lines it was broken over: {issues:?}");
+        let i = &issues[0];
+        assert_eq!(i["severity"], "warning");
+        assert_eq!((i["story"].clone(), i["para"].clone(), i["item"].clone()), (r["story"].clone(), json!(0), r["id"].clone()));
+        assert_eq!(i["range"], json!([6, 6 + URL.len()]));
+        assert_eq!(i["page"], json!(0));
+        assert!(i["message"].as_str().unwrap().contains("wider than its column"), "{}", i["message"]);
+        assert!(i.get("cell").is_none());
+
+        let wide = s.execute("frame.create", &json!({"rect": [72, 420, 572, 500], "content": "text", "text": text, "caret": false})).unwrap();
+        s.execute("text.select", &json!({"story": wide["story"], "anchor": 0, "focus": 0})).unwrap();
+        s.execute("type.para", &json!({"attrs": {"hyphenate": false}})).unwrap();
+        assert!(broken(&mut s).iter().all(|i| i["item"] != wide["id"]), "the address fits a wide column");
+    }
+
+    #[test]
+    fn a_word_wider_than_its_table_cell_names_the_cell() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        // Text without hyphenation, as a contact cell is set.
+        s.execute("style.paragraph.edit", &json!({"name": "[Basic Paragraph]", "para": {"hyphenate": false}})).unwrap();
+        let r = s.execute("frame.create", &json!({"rect": [72, 72, 500, 700], "content": "text", "text": ""})).unwrap();
+        s.execute("text.select", &json!({"story": r["story"], "anchor": 0, "focus": 0})).unwrap();
+        let t = s.execute("table.insert", &json!({"rows": 2, "cols": 4})).unwrap();
+        s.execute("table.setCell", &json!({"row": 1, "col": 2, "text": format!("See {URL}")})).unwrap();
+        let issues = broken(&mut s);
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        let i = &issues[0];
+        assert_eq!((i["table"].clone(), i["cell"].clone()), (t["table"].clone(), json!([1, 2])));
+        assert_eq!(i["range"], json!([4, 4 + URL.len()]), "in the cell's text");
+        assert_eq!((i["story"].clone(), i["item"].clone()), (r["story"].clone(), r["id"].clone()));
+        assert!(i["message"].as_str().unwrap().contains("wider than its cell"), "{}", i["message"]);
     }
 }

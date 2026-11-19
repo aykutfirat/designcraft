@@ -226,6 +226,9 @@ pub struct Line {
     pub hj: u8,
     /// The paragraph's Keep Options couldn't be honoured here (Highlight Keep Violations).
     pub keep_violation: bool,
+    /// The line ends inside a word too wide for any line of its column, broken there without a
+    /// hyphen (an emergency break; preflight reports it).
+    pub broken_word: bool,
     /// The drop cap a paragraph's first line starts with (its first glyphs, set down to a later
     /// line's baseline).
     pub drop_cap: Option<DropCapBox>,
@@ -1811,6 +1814,7 @@ fn compose_with_db(doc: &Document, story: &Story, frames: &[FrameSpec], opts: &C
                     para: pi,
                     glyphs: placed,
                     hyphenated: b.hyphen,
+                    broken_word: b.emergency,
                     first_in_para: line_no == 0,
                     last_in_para: last,
                     end_x,

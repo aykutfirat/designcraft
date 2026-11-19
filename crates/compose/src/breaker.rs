@@ -20,6 +20,8 @@ pub struct Break {
     pub hyphen: bool,
     /// Ended by a forced break (paragraph end, forced line break, column/frame/page break).
     pub forced: bool,
+    /// Ended inside a word wider than the measure, with no hyphen: an emergency break.
+    pub emergency: bool,
 }
 
 /// Spacing parameters (from the paragraph's Justification and Hyphenation settings), as fractions.
@@ -499,7 +501,7 @@ struct Node {
 /// Knuth–Plass total-fit line breaking. `width(line)` gives each line's measure.
 pub fn knuth_plass(glyphs: &[Glyph], hyph_after: &[bool], sp: &Spacing, width: &dyn Fn(usize) -> f64) -> Vec<Break> {
     if glyphs.is_empty() {
-        return vec![Break { start: 0, end: 0, next: 0, hyphen: false, forced: true }];
+        return vec![Break { start: 0, end: 0, next: 0, hyphen: false, forced: true, emergency: false }];
     }
     let (mut items, mut ig) = items(glyphs, hyph_after, &[], sp);
     // A word gets emergency breaks only when no line could hold it: beside a wrap object some
@@ -818,6 +820,7 @@ fn breaks_from_positions(items: &[Item], ig: &[usize], glyphs: &[Glyph], chain: 
             }
             Kind::Glue | Kind::Box => (ig[b], false, false),
         };
+        let emergency = it.kind == Kind::Penalty && it.emergency;
         // Trim trailing spaces from the visible range; skip leading spaces of the next line.
         let mut vis_end = end;
         while vis_end > start && glyphs[vis_end - 1].is_space() {
@@ -828,11 +831,11 @@ fn breaks_from_positions(items: &[Item], ig: &[usize], glyphs: &[Glyph], chain: 
             next += 1;
         }
         let forced_glyph = end > 0 && end <= n && is_forced(glyphs[end - 1].ch);
-        out.push(Break { start, end: vis_end, next, hyphen, forced: forced || forced_glyph });
+        out.push(Break { start, end: vis_end, next, hyphen, forced: forced || forced_glyph, emergency });
         start = next;
     }
     if out.is_empty() {
-        out.push(Break { start: 0, end: n, next: n, hyphen: false, forced: true });
+        out.push(Break { start: 0, end: n, next: n, hyphen: false, forced: true, emergency: false });
     }
     // Lines produced past the paragraph end are dropped, except the empty line after a trailing
     // forced line break (a trailing column, frame or page break ends the paragraph).
@@ -867,7 +870,7 @@ pub fn greedy(
     let mut hyphens = 0u32;
     let mut hy_cache = Vec::new();
     if n == 0 {
-        return vec![Break { start: 0, end: 0, next: 0, hyphen: false, forced: true }];
+        return vec![Break { start: 0, end: 0, next: 0, hyphen: false, forced: true, emergency: false }];
     }
     let may_hyphenate = |hyphens: u32| sp.hyphen_limit == 0 || hyphens < sp.hyphen_limit;
     while start < n {
@@ -879,6 +882,7 @@ pub fn greedy(
         let mut last_space: Option<(usize, f64)> = None; // (break position, line width there)
         let mut i = start;
         let mut brk: Option<(usize, bool, bool)> = None;
+        let mut emergency = false;
         while i < n {
             let g = &glyphs[i];
             if is_forced(g.ch) {
@@ -920,7 +924,10 @@ pub fn greedy(
                         (last_space.map_or(i, |s| s.0), false, false)
                     }
                     Some((p, h)) => (p, h, false),
-                    None => (emergency_split(glyphs, start, i), false, false),
+                    None => {
+                        emergency = true;
+                        (emergency_split(glyphs, start, i), false, false)
+                    }
                 });
                 break;
             }
@@ -954,7 +961,7 @@ pub fn greedy(
             next += 1;
         }
         let next = next.max(start + 1).min(n.max(start + 1));
-        out.push(Break { start, end: vis_end, next: next.min(n), hyphen, forced: forced || end == n });
+        out.push(Break { start, end: vis_end, next: next.min(n), hyphen, forced: forced || end == n, emergency });
         if next >= n {
             break;
         }
@@ -966,7 +973,7 @@ pub fn greedy(
     if let Some(last) = glyphs.last()
         && last.ch == designcraft_doc::story::FORCED_LINE_BREAK
     {
-        out.push(Break { start: n, end: n, next: n, hyphen: false, forced: true });
+        out.push(Break { start: n, end: n, next: n, hyphen: false, forced: true, emergency: false });
     }
     out
 }
