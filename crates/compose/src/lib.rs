@@ -1012,6 +1012,27 @@ fn compose_with_db(doc: &Document, story: &Story, frames: &[FrameSpec], opts: &C
             list_counter = ListCounter::default();
             boxes[pi] = None;
             cur.pending += pp.space_after;
+            // A table in a paragraph that spans the columns: the columns below start under its
+            // foot, as under a spanning line of text (a Next Column after it moves on among those
+            // columns instead of to the frame's top, over the table).
+            let spanning = matches!(pp.span_columns, SpanColumns::Span(n) if n != 1);
+            if spanning
+                && cols.get(cur.fi).is_some_and(|c| c.len() > 1)
+                && let Some(ft) = out.frames.get(cur.fi)
+                && let Some(l) = ft.lines.last().filter(|l| l.para == pi)
+            {
+                let above = Above {
+                    top: l.baseline + l.descent,
+                    baseline: l.baseline,
+                    descent: l.descent,
+                    reference: cur.last_reference,
+                    aki_below: cur.aki_below,
+                    // The table's and the paragraph's space after, or the span's if larger.
+                    pending: cur.pending.max(pp.span_space_after),
+                };
+                cur.band = Band { para: pi + 1, line0: ft.lines.len(), above: Some(above), tail: None };
+                cur.pending = above.pending;
+            }
             pi += 1;
             continue;
         }
