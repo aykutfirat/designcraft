@@ -7549,5 +7549,14 @@ fn lines_ending_inside_a_word_too_wide_for_the_column_are_marked() {
         let (d, sid, _) = doc_with("Visit the website today for more", Rect::new(0.0, 0.0, 80.0, 400.0), no_hyphens.clone());
         let cs = compose_story(&d, sid, &ComposeOptions::default());
         assert!(cs.frames[0].lines.len() > 1 && cs.frames[0].lines.iter().all(|l| !l.broken_word));
+
+        // A break at a right indent tab or a no-break space breaks no word.
+        for (text, width) in [("Medical\u{E006}12", 45.0), ("Medical\u{E006}12", 52.0), ("Medical\u{A0}12", 45.0), ("Medical\u{A0}12", 52.0)] {
+            let (d, sid, _) = doc_with(text, Rect::new(0.0, 0.0, width, 400.0), no_hyphens.clone());
+            let cs = compose_story(&d, sid, &ComposeOptions::default());
+            let lines = &cs.frames[0].lines;
+            let shown: Vec<&str> = lines.iter().map(|l| &text[l.range.clone()]).collect();
+            assert!(lines.iter().all(|l| !l.broken_word), "{composer:?} {text:?} at {width}: {shown:?}");
+        }
     }
 }

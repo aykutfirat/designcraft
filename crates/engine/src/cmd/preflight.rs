@@ -185,12 +185,20 @@ struct BrokenWord {
     word: String,
 }
 
+/// A character that ends a word: a space other than a no-break one, a tab, a right indent tab or
+/// another marker that sets no letters.
+fn word_edge(c: char) -> bool {
+    use designcraft_doc::story::{COLUMN_BREAK, EVEN_PAGE_BREAK, FRAME_BREAK, INDENT_HERE, ODD_PAGE_BREAK, PAGE_BREAK, RIGHT_INDENT_TAB};
+    (c.is_whitespace() && !matches!(c, '\u{A0}' | '\u{202F}' | '\u{2007}'))
+        || matches!(c, RIGHT_INDENT_TAB | INDENT_HERE | COLUMN_BREAK | FRAME_BREAK | PAGE_BREAK | ODD_PAGE_BREAK | EVEN_PAGE_BREAK)
+}
+
 /// The word around story byte `at` (a break inside it): from the space before to the space after.
 fn word_at(text: &str, at: usize) -> Option<std::ops::Range<usize>> {
     let before = text.get(..at)?;
     let after = text.get(at..)?;
-    let start = before.char_indices().rev().find(|(_, c)| c.is_whitespace()).map_or(0, |(i, c)| i + c.len_utf8());
-    let end = at + after.char_indices().find(|(_, c)| c.is_whitespace()).map_or(after.len(), |(i, _)| i);
+    let start = before.char_indices().rev().find(|&(_, c)| word_edge(c)).map_or(0, |(i, c)| i + c.len_utf8());
+    let end = at + after.char_indices().find(|&(_, c)| word_edge(c)).map_or(after.len(), |(i, _)| i);
     Some(start..end)
 }
 
@@ -746,6 +754,18 @@ mod broken_word_tests {
     }
 
     const URL: &str = "www.examplecarrierwebsitemembers.com";
+
+    /// The word reported around a break runs from one word edge to the next: a no-break space is
+    /// inside it, a space, a tab and a right indent tab are not.
+    #[test]
+    fn the_word_around_a_break_keeps_no_break_spaces_and_stops_at_tabs() {
+        let text = "Call 1-800\u{A0}555\u{E006}12 now";
+        let at = text.find("55").unwrap() + 1;
+        let w = super::word_at(text, at).unwrap();
+        assert_eq!(&text[w], "1-800\u{A0}555");
+        let at = text.find("12").unwrap() + 1;
+        assert_eq!(&text[super::word_at(text, at).unwrap()], "12");
+    }
 
     /// A web address wider than its 80 pt column printed in three pieces, no hyphen, and
     /// preflight said nothing.
