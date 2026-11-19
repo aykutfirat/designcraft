@@ -487,6 +487,7 @@ fn emit(
         para: pi,
         glyphs: vec![],
         hyphenated: false,
+        broken_word: false,
         first_in_para: first,
         last_in_para: last,
         end_x: right,

@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use super::{CommandSpec, cmd, has_doc};
 use crate::{Result, Session};
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Issue {
     /// `error` or `warning`.
@@ -23,11 +23,27 @@ pub struct Issue {
     pub item: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub page: Option<usize>,
+    /// Text issues: the story, its paragraph (index) and the story byte range at fault.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub story: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub para: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub range: Option<[usize; 2]>,
+    /// Keep violations: the Keep Option broken (`keepWithNext`, `keepAllLines`, `keepStartEndLines`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
+    /// Text in a table cell: the table (its id) anchored in `story`, and the cell's row and
+    /// column; `range` is then in the cell's text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub table: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cell: Option<[usize; 2]>,
 }
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![cmd!(query "preflight.run", "Preflight Document", ["Window", "Output", "Preflight"], None,
-        "{minPpi?: 150} → issues [{severity, kind, message, item?, page?}]", has_doc, run)]
+        "{minPpi?: 150} → issues [{severity, kind, message, item?, page?, story?, para?, range?: [start, end] story bytes, reason?, table?, cell?: [row, column] (range is then in the cell's text)}]; kinds: overset, unplacedStory, keepViolation (reason keepWithNext|keepAllLines|keepStartEndLines), brokenWord (a word wider than its column broken without a hyphen), missingFont, missingFontStyle, missingGlyphs, missingLink, lowResolution, emptyText, rgbColor, unsupportedTypography", has_doc, run)]
 }
 
 fn page_of(d: &Document, sr: SpreadRef, it: &Item, parent: Affine) -> Option<usize> {
@@ -113,6 +129,102 @@ fn overset_location(s: &Session, target: designcraft_doc::ItemId) -> Option<(des
     None
 }
 
+/// Characters of a paragraph's text a text issue quotes.
+const QUOTED_CHARS: usize = 40;
+
+/// A paragraph's text as an issue quotes it: its first words, on one line.
+fn quoted(text: &str) -> String {
+    let one_line: String = text.chars().map(|c| if c.is_control() || ('\u{E000}'..='\u{F8FF}').contains(&c) { ' ' } else { c }).collect();
+    let t = one_line.trim();
+    match t.char_indices().nth(QUOTED_CHARS) {
+        Some((at, _)) => format!("{}…", t.get(..at).unwrap_or(t).trim_end()),
+        None => t.to_string(),
+    }
+}
+
+/// Keep Options the layout couldn't honour (a heading kept with its text but left at a column's
+/// foot, lines kept together but split): one warning per paragraph, at the frame and page of its
+/// first line.
+fn keep_violations(s: &Session, story: &designcraft_doc::Story, cs: &ComposedStory, out: &mut Vec<Issue>) {
+    if cs.keep_violations.is_empty() {
+        return;
+    }
+    let ranges = story.para_ranges();
+    for k in &cs.keep_violations {
+        let frame = cs.frames.iter().find(|f| f.lines.iter().any(|l| l.para == k.para)).map(|f| f.frame);
+        let location = frame.and_then(|f| overset_location(s, f));
+        let range = ranges.get(k.para).cloned();
+        let text = range.clone().and_then(|r| story.text.get(r)).unwrap_or("");
+        let what = match k.reason {
+            designcraft_compose::KeepReason::WithNext => "Keep with Next",
+            designcraft_compose::KeepReason::AllLines => "Keep All Lines Together",
+            designcraft_compose::KeepReason::StartEndLines => "Keep Lines Together at Start/End",
+        };
+        out.push(Issue {
+            severity: "warning",
+            kind: "keepViolation",
+            message: format!("{what} not honoured: paragraph {} “{}”", k.para + 1, quoted(text)),
+            item: location.map(|(item, _)| item.0).or(frame.map(|f| f.0)),
+            page: location.and_then(|(_, page)| page),
+            story: Some(story.id.0),
+            para: Some(k.para),
+            range: range.map(|r| [r.start, r.end]),
+            reason: Some(k.reason.name()),
+            ..Default::default()
+        });
+    }
+}
+
+/// A word too wide for its column, broken inside without a hyphen.
+struct BrokenWord {
+    frame: designcraft_doc::ItemId,
+    /// The table id and the cell (row, column) when the word is in a cell's text.
+    cell: Option<(u64, usize, usize)>,
+    para: usize,
+    range: std::ops::Range<usize>,
+    word: String,
+}
+
+/// The word around story byte `at` (a break inside it): from the space before to the space after.
+fn word_at(text: &str, at: usize) -> Option<std::ops::Range<usize>> {
+    let before = text.get(..at)?;
+    let after = text.get(at..)?;
+    let start = before.char_indices().rev().find(|(_, c)| c.is_whitespace()).map_or(0, |(i, c)| i + c.len_utf8());
+    let end = at + after.char_indices().find(|(_, c)| c.is_whitespace()).map_or(after.len(), |(i, _)| i);
+    Some(start..end)
+}
+
+/// Words broken by an emergency break in `cs` (whose text is `text`), cells' text included;
+/// each word once, however many lines it was broken over.
+fn broken_words(
+    cs: &ComposedStory,
+    text: &str,
+    owner: Option<designcraft_doc::ItemId>,
+    cell: Option<(u64, usize, usize)>,
+    depth: usize,
+    out: &mut Vec<BrokenWord>,
+) {
+    if depth > 16 {
+        return;
+    }
+    for f in &cs.frames {
+        let frame = owner.unwrap_or(f.frame);
+        for l in f.lines.iter().filter(|l| l.broken_word) {
+            let Some(range) = word_at(text, l.range.end) else { continue };
+            if out.iter().any(|w| w.cell == cell && w.range == range) {
+                continue;
+            }
+            let word = text.get(range.clone()).unwrap_or("").to_string();
+            out.push(BrokenWord { frame, cell, para: l.para, range, word });
+        }
+        for t in &f.tables {
+            for c in &t.cells {
+                broken_words(&c.text, &c.source, Some(frame), Some((t.table, c.row, c.col)), depth + 1, out);
+            }
+        }
+    }
+}
+
 pub fn check(s: &Session, min_ppi: f64) -> Vec<Issue> {
     let Some(st) = s.active() else { return vec![] };
     let d = &st.doc;
@@ -139,6 +251,32 @@ pub fn check(s: &Session, min_ppi: f64) -> Vec<Issue> {
                 },
                 item: location.map(|(item, _)| item.0).or(last.map(|i| i.0)),
                 page: location.and_then(|(_, page)| page),
+                story: Some(story.id.0),
+                range: cs.overset_at.map(|at| [at, story.text.len()]),
+                ..Default::default()
+            });
+        }
+        keep_violations(s, story, &cs, &mut out);
+        let mut words = Vec::new();
+        broken_words(&cs, &story.text, None, None, 0, &mut words);
+        for w in words {
+            let location = overset_location(s, w.frame);
+            out.push(Issue {
+                severity: "warning",
+                kind: "brokenWord",
+                message: format!(
+                    "Word wider than its {}, broken without a hyphen: “{}”",
+                    if w.cell.is_some() { "cell" } else { "column" },
+                    quoted(&w.word)
+                ),
+                item: location.map(|(item, _)| item.0).or(Some(w.frame.0)),
+                page: location.and_then(|(_, page)| page),
+                story: Some(story.id.0),
+                para: Some(w.para),
+                range: Some([w.range.start, w.range.end]),
+                table: w.cell.map(|(t, _, _)| t),
+                cell: w.cell.map(|(_, r, c)| [r, c]),
+                ..Default::default()
             });
         }
     }
@@ -216,6 +354,7 @@ pub fn check(s: &Session, min_ppi: f64) -> Vec<Issue> {
                 message: format!("Missing font style: {} {} (using {} {})", font.family, font.style, font.resolved_family, font.resolved_style),
                 item: None,
                 page: None,
+                ..Default::default()
             });
         }
 
@@ -224,10 +363,17 @@ pub fn check(s: &Session, min_ppi: f64) -> Vec<Issue> {
         }
     }
     for f in missing_fonts {
-        out.push(Issue { severity: "error", kind: "missingFont", message: format!("Missing font: {f}"), item: None, page: None });
+        out.push(Issue {
+            severity: "error",
+            kind: "missingFont",
+            message: format!("Missing font: {f}"),
+            item: None,
+            page: None,
+            ..Default::default()
+        });
     }
     for message in unsupported_typography {
-        out.push(Issue { severity: "warning", kind: "unsupportedTypography", message, item: None, page: None });
+        out.push(Issue { severity: "warning", kind: "unsupportedTypography", message, item: None, page: None, ..Default::default() });
     }
     for (face, chars, item) in missing {
         let listed: Vec<String> = chars.iter().take(MISSING_GLYPHS_LISTED).map(char::to_string).collect();
@@ -239,6 +385,7 @@ pub fn check(s: &Session, min_ppi: f64) -> Vec<Issue> {
             message: format!("Missing glyphs in {} {}: {}{more}", face.family, face.style, listed.join(" ")),
             item: Some(item.0),
             page: d.find(item).zip(d.item(item)).and_then(|(loc, it)| page_of(d, loc.spread, it, d.parent_xf(&loc))),
+            ..Default::default()
         });
     }
     // Carry the ancestor transform in the same order as rendering, retaining pre-order.
@@ -250,13 +397,21 @@ pub fn check(s: &Session, min_ppi: f64) -> Vec<Issue> {
             let page = page_of(d, SpreadRef::Doc(si), it, parent);
             match &it.content {
                 Content::Graphic(g) => match d.assets.get(&g.asset) {
-                    None => out.push(Issue { severity: "error", kind: "missingLink", message: "Missing graphic".into(), item: Some(it.id.0), page }),
+                    None => out.push(Issue {
+                        severity: "error",
+                        kind: "missingLink",
+                        message: "Missing graphic".into(),
+                        item: Some(it.id.0),
+                        page,
+                        ..Default::default()
+                    }),
                     Some(a) if a.data.is_empty() || super::links::link_missing(a) => out.push(Issue {
                         severity: "error",
                         kind: "missingLink",
                         message: format!("Missing link: {}", a.link.as_deref().unwrap_or(&a.name)),
                         item: Some(it.id.0),
                         page,
+                        ..Default::default()
                     }),
                     Some(a) => {
                         // Placed PDF and SVG pages export as vectors; `pixels` is only the preview's.
@@ -277,13 +432,21 @@ pub fn check(s: &Session, min_ppi: f64) -> Vec<Issue> {
                                     message: format!("{}: effective {ppi:.0} ppi (< {min_ppi:.0})", a.name),
                                     item: Some(it.id.0),
                                     page,
+                                    ..Default::default()
                                 });
                             }
                         }
                     }
                 },
                 Content::Text(tf) if d.story(tf.story).is_some_and(|s| s.is_empty()) => {
-                    out.push(Issue { severity: "warning", kind: "emptyText", message: "Empty text frame".into(), item: Some(it.id.0), page });
+                    out.push(Issue {
+                        severity: "warning",
+                        kind: "emptyText",
+                        message: "Empty text frame".into(),
+                        item: Some(it.id.0),
+                        page,
+                        ..Default::default()
+                    });
                 }
                 _ => {}
             }
@@ -299,6 +462,7 @@ pub fn check(s: &Session, min_ppi: f64) -> Vec<Issue> {
                     message: format!("RGB swatch in a print document: {}", sw.name),
                     item: None,
                     page: None,
+                    ..Default::default()
                 });
             }
         }
@@ -492,5 +656,141 @@ mod overset_page_tests {
         assert_eq!(overset_page(&mut s), 1);
         s.execute("transform.move", &json!({"dx": 612, "dy": 0, "ids": [g]})).unwrap();
         assert_eq!(overset_page(&mut s), 2);
+    }
+}
+
+#[cfg(test)]
+mod keep_violation_tests {
+    use serde_json::{Value, json};
+
+    use crate::Session;
+
+    fn keep_issues(s: &mut Session) -> Vec<Value> {
+        let r = s.execute("preflight.run", &json!({})).unwrap();
+        r["issues"].as_array().unwrap().iter().filter(|i| i["kind"] == "keepViolation").cloned().collect()
+    }
+
+    /// A paragraph kept together (All Lines) that no column can hold was split silently: the
+    /// screen highlighted it, preflight said nothing.
+    #[test]
+    fn lines_kept_together_but_split_are_reported_with_story_and_paragraph() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        let text = format!("{}\nTail paragraph.", "word ".repeat(120));
+        let r = s.execute("frame.create", &json!({"rect": [72, 72, 400, 160], "content": "text", "text": text, "caret": false})).unwrap();
+        s.execute("object.textFrameOptions", &json!({"ids": [r["id"]], "columns": 2})).unwrap();
+        assert!(keep_issues(&mut s).is_empty(), "no keep options, no issue");
+        s.execute("text.select", &json!({"story": r["story"], "anchor": 0, "focus": 0})).unwrap();
+        s.execute("type.para", &json!({"keepLinesTogether": true, "keepAllLines": true})).unwrap();
+        let issues = keep_issues(&mut s);
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        let i = &issues[0];
+        assert_eq!(i["severity"], "warning");
+        assert_eq!(i["reason"], "keepAllLines");
+        assert_eq!((i["story"].clone(), i["para"].clone()), (r["story"].clone(), json!(0)));
+        assert_eq!(i["range"], json!([0, 600]), "the paragraph's story bytes, its mark excluded");
+        assert_eq!((i["item"].clone(), i["page"].clone()), (r["id"].clone(), json!(0)));
+        assert!(i["message"].as_str().unwrap().contains("Keep All Lines Together not honoured: paragraph 1 “word word"), "{}", i["message"]);
+    }
+
+    fn two_line_frames(s: &mut Session, text: &str) -> Value {
+        let a = s.execute("frame.create", &json!({"rect": [72, 72, 300, 104], "content": "text", "text": text, "caret": false})).unwrap();
+        let b = s.execute("frame.create", &json!({"rect": [72, 200, 300, 232], "content": "text", "caret": false})).unwrap();
+        s.execute("text.thread", &json!({"from": a["id"], "to": b["id"]})).unwrap();
+        a
+    }
+
+    /// A heading kept with the next two lines, in frames too short to hold it with them: it is set
+    /// apart from them anyway, and preflight now says so.
+    #[test]
+    fn a_heading_kept_with_next_in_frames_too_short_is_reported() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        let a = two_line_frames(&mut s, &format!("The Heading\n{}", "body ".repeat(18)));
+        assert!(keep_issues(&mut s).is_empty(), "no keep options, no issue");
+        s.execute("text.select", &json!({"story": a["story"], "anchor": 0, "focus": 0})).unwrap();
+        s.execute("type.para", &json!({"attrs": {"keepWithNext": 2}})).unwrap();
+        let issues = keep_issues(&mut s);
+        let i = issues.iter().find(|i| i["para"] == 0).unwrap_or_else(|| panic!("the heading is reported: {issues:?}"));
+        assert_eq!(i["reason"], "keepWithNext");
+        assert_eq!(i["story"], a["story"]);
+        assert_eq!(i["range"], json!([0, 11]));
+        assert!(i["message"].as_str().unwrap().starts_with("Keep with Next not honoured: paragraph 1 “The Heading”"), "{}", i["message"]);
+    }
+
+    /// Lines kept together at start and end (two each) of a three-line paragraph, in frames of
+    /// two lines: every split leaves one line alone.
+    #[test]
+    fn start_and_end_lines_that_cannot_be_kept_are_reported() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        let a = two_line_frames(&mut s, &"body ".repeat(18));
+        s.execute("text.select", &json!({"story": a["story"], "anchor": 0, "focus": 0})).unwrap();
+        s.execute("type.para", &json!({"attrs": {"keepLinesTogether": true, "keepFirst": 2, "keepLast": 2}})).unwrap();
+        let issues = keep_issues(&mut s);
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert_eq!(issues[0]["reason"], "keepStartEndLines");
+        assert_eq!(issues[0]["para"], 0);
+    }
+}
+
+#[cfg(test)]
+mod broken_word_tests {
+    use serde_json::{Value, json};
+
+    use crate::Session;
+
+    fn broken(s: &mut Session) -> Vec<Value> {
+        let r = s.execute("preflight.run", &json!({})).unwrap();
+        r["issues"].as_array().unwrap().iter().filter(|i| i["kind"] == "brokenWord").cloned().collect()
+    }
+
+    const URL: &str = "www.examplecarrierwebsitemembers.com";
+
+    /// A web address wider than its 80 pt column printed in three pieces, no hyphen, and
+    /// preflight said nothing.
+    #[test]
+    fn a_word_wider_than_its_column_is_reported_once_with_its_range() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        let text = format!("Visit {URL} today.\nA second paragraph that fits.");
+        let r = s.execute("frame.create", &json!({"rect": [72, 72, 152, 400], "content": "text", "text": text, "caret": false})).unwrap();
+        // Hyphenated, the address breaks with hyphens: no fault.
+        assert!(broken(&mut s).is_empty());
+        s.execute("text.select", &json!({"story": r["story"], "anchor": 0, "focus": 0})).unwrap();
+        s.execute("type.para", &json!({"attrs": {"hyphenate": false}})).unwrap();
+        let issues = broken(&mut s);
+        assert_eq!(issues.len(), 1, "one word, however many lines it was broken over: {issues:?}");
+        let i = &issues[0];
+        assert_eq!(i["severity"], "warning");
+        assert_eq!((i["story"].clone(), i["para"].clone(), i["item"].clone()), (r["story"].clone(), json!(0), r["id"].clone()));
+        assert_eq!(i["range"], json!([6, 6 + URL.len()]));
+        assert_eq!(i["page"], json!(0));
+        assert!(i["message"].as_str().unwrap().contains("wider than its column"), "{}", i["message"]);
+        assert!(i.get("cell").is_none());
+
+        let wide = s.execute("frame.create", &json!({"rect": [72, 420, 572, 500], "content": "text", "text": text, "caret": false})).unwrap();
+        s.execute("text.select", &json!({"story": wide["story"], "anchor": 0, "focus": 0})).unwrap();
+        s.execute("type.para", &json!({"attrs": {"hyphenate": false}})).unwrap();
+        assert!(broken(&mut s).iter().all(|i| i["item"] != wide["id"]), "the address fits a wide column");
+    }
+
+    #[test]
+    fn a_word_wider_than_its_table_cell_names_the_cell() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        // Text without hyphenation, as a contact cell is set.
+        s.execute("style.paragraph.edit", &json!({"name": "[Basic Paragraph]", "para": {"hyphenate": false}})).unwrap();
+        let r = s.execute("frame.create", &json!({"rect": [72, 72, 500, 700], "content": "text", "text": ""})).unwrap();
+        s.execute("text.select", &json!({"story": r["story"], "anchor": 0, "focus": 0})).unwrap();
+        let t = s.execute("table.insert", &json!({"rows": 2, "cols": 4})).unwrap();
+        s.execute("table.setCell", &json!({"row": 1, "col": 2, "text": format!("See {URL}")})).unwrap();
+        let issues = broken(&mut s);
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        let i = &issues[0];
+        assert_eq!((i["table"].clone(), i["cell"].clone()), (t["table"].clone(), json!([1, 2])));
+        assert_eq!(i["range"], json!([4, 4 + URL.len()]), "in the cell's text");
+        assert_eq!((i["story"].clone(), i["item"].clone()), (r["story"].clone(), r["id"].clone()));
+        assert!(i["message"].as_str().unwrap().contains("wider than its cell"), "{}", i["message"]);
     }
 }

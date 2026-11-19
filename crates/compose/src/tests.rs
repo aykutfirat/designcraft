@@ -7448,3 +7448,77 @@ fn greek_text_gets_greek_hyphenation() {
     let el = hyphen::Lang::for_language("Greek").unwrap();
     assert_eq!(hyphen::hyphen_points_in("ανθρωπος", &hyphen::Limits::default(), el), vec![2, 5]);
 }
+
+/// A two-column frame: a paragraph spanning both columns, then a paragraph that starts in the
+/// next column. With `table` the spanning paragraph holds a table, otherwise a line of text.
+fn span_then_next_column(table: bool) -> (Document, StoryId) {
+    let text = if table { format!("\n{LOREM}\n{LOREM}") } else { format!("A heading across the columns\n{LOREM}\n{LOREM}") };
+    let (mut d, sid, fid) = doc_with(&text, Rect::new(0.0, 0.0, 540.0, 500.0), ParaAttrs::default());
+    d.item_mut(fid).unwrap().text_frame_mut().unwrap().options.columns = 2;
+    let st = d.story_mut(sid).unwrap();
+    if table {
+        st.insert_table(0, filled(4, 2, 1, 500.0));
+    }
+    st.paras[0].para.span_columns = Some(SpanColumns::Span(0));
+    st.paras[1].para.start_paragraph = Some(StartParagraph::NextColumn);
+    d.check().unwrap();
+    (d, sid)
+}
+
+/// The text after a spanning table that starts in the next column was set at the frame's top in
+/// the second column, over the table: the columns below a span start under it, a table as much as
+/// a line of text, and Next Column moves on among those columns.
+#[test]
+fn next_column_after_a_spanning_table_starts_under_the_table() {
+    let (d, sid) = span_then_next_column(false);
+    let cs = compose_story(&d, sid, &ComposeOptions::default());
+    let ft = &cs.frames[0];
+    let heading = ft.lines.iter().find(|l| l.para == 0).unwrap();
+    let first = ft.lines.iter().find(|l| l.para == 1).unwrap();
+    assert_eq!(first.column, 1, "a text span: Next Column is the second column under the span");
+    assert!(line_box(first).0 >= line_box(heading).1 - 0.5);
+
+    let (d, sid) = span_then_next_column(true);
+    let cs = compose_story(&d, sid, &ComposeOptions::default());
+    assert!(!cs.is_overset());
+    let ft = &cs.frames[0];
+    let tf = ft.tables.first().expect("the table is set");
+    assert!(tf.rect.width() > 400.0, "the table spans both columns: {:?}", tf.rect);
+    let first = ft.lines.iter().find(|l| l.para == 1).unwrap();
+    assert_eq!(first.column, 1, "a table span: Next Column is the second column, as after a text span");
+    assert!(line_box(first).0 >= tf.rect.y1 - 0.5, "the text starts at {:.1}, under the table's foot at {:.1}", line_box(first).0, tf.rect.y1);
+    for l in ft.lines.iter().filter(|l| l.para > 0) {
+        let (top, bottom) = line_box(l);
+        let x_overlap = l.x0 < tf.rect.x1 - 0.5 && tf.rect.x0 < l.x1 - 0.5;
+        assert!(!(x_overlap && top < tf.rect.y1 - 0.5 && tf.rect.y0 < bottom - 0.5), "para {} at {top:.1} over the table", l.para);
+    }
+    assert_no_overlap(ft);
+    // The paragraph after it continues in the same column.
+    assert!(ft.lines.iter().filter(|l| l.para == 2).all(|l| l.column == 1));
+}
+
+/// A word wider than its column is broken inside, with no hyphen: the lines it ends are marked so
+/// preflight can report it, under either composer; a line ended at a space is not.
+#[test]
+fn lines_ending_inside_a_word_too_wide_for_the_column_are_marked() {
+    for composer in [Composer::Paragraph, Composer::SingleLine] {
+        let text = "Visit www.examplecarrierwebsitemembers.com today for more";
+        // Hyphenation off (with it, the word is hyphenated, which is no fault).
+        let no_hyphens = ParaAttrs { hyphenate: Some(false), composer: Some(composer), ..Default::default() };
+        let (d, sid, _) = doc_with(text, Rect::new(0.0, 0.0, 80.0, 400.0), no_hyphens.clone());
+        let cs = compose_story(&d, sid, &ComposeOptions::default());
+        let lines = &cs.frames[0].lines;
+        let broken: Vec<&str> = lines.iter().filter(|l| l.broken_word).map(|l| &text[l.range.clone()]).collect();
+        assert!(!broken.is_empty(), "{composer:?}: the address is broken over lines");
+        let (url_start, url_end) = (6, 6 + "www.examplecarrierwebsitemembers.com".len());
+        for l in lines.iter().filter(|l| l.broken_word) {
+            assert!(l.range.end > url_start && l.range.end < url_end, "{composer:?}: broken inside the address at {}", l.range.end);
+            assert!(!l.hyphenated);
+        }
+        assert!(lines.iter().filter(|l| !l.broken_word).all(|l| l.range.end <= url_start || l.range.end >= url_end), "{composer:?}");
+
+        let (d, sid, _) = doc_with("Visit the website today for more", Rect::new(0.0, 0.0, 80.0, 400.0), no_hyphens.clone());
+        let cs = compose_story(&d, sid, &ComposeOptions::default());
+        assert!(cs.frames[0].lines.len() > 1 && cs.frames[0].lines.iter().all(|l| !l.broken_word));
+    }
+}

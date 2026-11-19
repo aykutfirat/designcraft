@@ -837,11 +837,12 @@ pub fn digits_in(s: &str) -> Option<designcraft_doc::Digits> {
     [Digits::Default, Digits::Arabic, Digits::Hindi, Digits::Farsi, Digits::Native].into_iter().find(|d| digits_out(*d) == s)
 }
 
-/// A TOC separator in IDML's special-character notation: `^t` is a tab, `^^` a caret.
+/// A TOC separator in IDML's special-character notation: `^t` is a tab, `^y` the right indent tab, `^^` a caret.
 pub fn toc_separator_out(s: &str) -> String {
-    s.replace('^', "^^").replace('\t', "^t")
+    s.replace('^', "^^").replace('\t', "^t").replace(designcraft_doc::story::RIGHT_INDENT_TAB, "^y")
 }
-/// IDML TOC separator → text (`^t` and `^y`, the right indent tab, are tabs; other codes stay).
+/// IDML TOC separator → text (`^t` is a tab, `^y` the right indent tab, which sets the page number at the
+/// paragraph's right indent; other codes stay).
 pub fn toc_separator_in(s: &str) -> String {
     // InDesign writes its built-in values with the `$ID/` prefix (`$ID/^y`, the right indent tab).
     let s = s.strip_prefix("$ID/").unwrap_or(s);
@@ -853,7 +854,8 @@ pub fn toc_separator_in(s: &str) -> String {
             continue;
         }
         match it.next() {
-            Some('t' | 'y') => out.push('\t'),
+            Some('t') => out.push('\t'),
+            Some('y') => out.push(designcraft_doc::story::RIGHT_INDENT_TAB),
             Some('^') => out.push('^'),
             Some(o) => {
                 out.push('^');
