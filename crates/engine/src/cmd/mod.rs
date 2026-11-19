@@ -53,6 +53,7 @@ mod scripts;
 mod select;
 pub mod spelling;
 mod states;
+pub mod story_layout;
 mod strokes;
 mod style;
 pub mod table;
@@ -228,6 +229,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(datamerge::specs());
         v.extend(interactive::specs());
         v.extend(preflight::specs());
+        v.extend(story_layout::specs());
         v
     })
 }
