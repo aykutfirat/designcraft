@@ -6,15 +6,21 @@
 //! each pair the gap between the left glyph's right edge and the right glyph's left edge is read
 //! in the bands where both have ink. Each band's gap counts at most `CAP_DEPTH` more than the
 //! pair's nearest gap, so the open side of `c`, `e` or `r` is not taken for space to close. The
-//! pair then moves `GAIN` of the way towards a gap of `TARGET` em, within `MAX_TIGHTEN` and
+//! pair then moves `GAIN` of the way towards the face's target gap, within `MAX_TIGHTEN` and
 //! `MAX_LOOSEN`, and every pair of a size takes the same size term on top: small type sets
 //! looser, large type slightly tighter. Diagonal pairs (`AV`, `To`) and letter-punctuation pairs
 //! (`r.`) close up; round pairs (`oo`) and pairs that nearly touch open.
 //!
+//! The target is `TARGET` em, lowered for a face whose own `nn` gap (its stem rhythm, read the
+//! same way) is narrower than `STEM_REF` em: heavy and display weights set their letters closer
+//! than a text weight does, and a single target spreads them wider than InDesign.
+//!
 //! The constants were read off InDesign's output (clean-room observation of PDFs it set with
 //! Optical kerning, every pair's spacing against its glyph outlines): the gain and the size term
-//! hold across the four weights of one text family and across sizes 8-34 pt; the target is fitted
-//! over every face observed, each family checked against a fit without it.
+//! hold across the four weights of one text family and across sizes 8-34 pt; the target and its
+//! slope are fitted over every face observed, each family checked against a fit without it, and
+//! the target then lowered so no face sets wider than InDesign held out: a wide line cuts text,
+//! a narrow one only loosens it.
 //!
 //! Profiles are cached per (face, glyph), so body text in Optical costs one outline walk per
 //! distinct glyph.
@@ -32,8 +38,12 @@ const BANDS: usize = 50;
 /// How much more than the pair's nearest gap one band's gap may count, in em.
 const CAP_DEPTH: f64 = 0.06;
 /// The gap pairs move towards, in em, and how far they move (1 = all the way).
-const TARGET: f64 = 0.146274;
+const TARGET: f64 = 0.139376;
 const GAIN: f64 = 0.3818;
+/// A face whose `nn` gap is below `STEM_REF` em has its target lowered by `STEM_SLOPE` times the
+/// difference.
+const STEM_REF: f64 = 0.146274;
+const STEM_SLOPE: f64 = 0.6618;
 /// Tightest and loosest adjustment from the pair's shape, in em (before the size term).
 const MAX_TIGHTEN: f64 = -0.12;
 const MAX_LOOSEN: f64 = 0.06;
@@ -47,6 +57,7 @@ const SIZE_MAX: f64 = 34.0;
 /// A glyph wider or taller than this many em is not measured.
 const MAX_EXTENT: f64 = 8.0;
 const PROFILE_CACHE_MAX: usize = 20_000;
+const STEM_CACHE_MAX: usize = 2_000;
 
 /// A glyph's ink extent per band, in font units: `None` where the band holds no ink.
 #[derive(Clone, Debug)]
@@ -144,6 +155,28 @@ fn profile_of(db: &ScopedFonts<'_>, face: &FontFace, gid: u32) -> Arc<Profile> {
     w.entry(key).or_insert(p).clone()
 }
 
+static STEMS: LazyLock<RwLock<HashMap<u32, Option<f64>>>> = LazyLock::new(Default::default);
+
+/// The face's `nn` gap in font units ([`Profile::gap`] of two `n` at the `n`'s advance); `None`
+/// when the face has no `n` or its `n` has no ink to measure.
+fn stem_gap(db: &ScopedFonts<'_>, face: &FontFace) -> Option<f64> {
+    if let Some(g) = STEMS.read().unwrap_or_else(PoisonError::into_inner).get(&face.id()) {
+        return *g;
+    }
+    let n = face.glyph_for('n');
+    let g = if n == 0 {
+        None
+    } else {
+        let p = profile_of(db, face, n);
+        p.gap(&p, face.advance(n), face.upem)
+    };
+    let mut w = STEMS.write().unwrap_or_else(PoisonError::into_inner);
+    if w.len() >= STEM_CACHE_MAX {
+        w.clear();
+    }
+    *w.entry(face.id()).or_insert(g)
+}
+
 /// Whether `c` takes part in optical kerning: letters of the Latin, Greek and Cyrillic scripts,
 /// digits and Western punctuation. Spaces, marks, joined and ideographic scripts keep their
 /// font spacing, as do dashes (two bars end to end have no ink gap to measure, and `——` must
@@ -166,15 +199,23 @@ fn is_dash(c: char) -> bool {
 
 /// The size term for type set at `size` points, in em.
 fn size_term(size: f64) -> f64 {
-    let size = if size.is_finite() { size.clamp(SIZE_MIN, SIZE_MAX) } else { SIZE_KNEE };
+    // Infinities clamp to the nearest end; a size that is no number takes no size term.
+    let size = if size.is_nan() { SIZE_KNEE } else { size.clamp(SIZE_MIN, SIZE_MAX) };
     LOOSEN_PER_PT_BELOW * (SIZE_KNEE - size).max(0.0) - TIGHTEN_PER_PT_ABOVE * (size - SIZE_KNEE).max(0.0)
 }
 
+/// The target gap of a face whose `nn` gap is `stem` (font units), in font units. A face whose
+/// stem gap cannot be read keeps `TARGET`.
+fn target(stem: Option<f64>, upem: f64) -> f64 {
+    let lower = stem.filter(|s| s.is_finite()).map_or(0.0, |s| STEM_SLOPE * (STEM_REF * upem - s).max(0.0));
+    TARGET * upem - lower
+}
+
 /// The adjustment for a pair set at `size` points, in font units: how far the first glyph's
-/// advance moves. `gap` is the pair's [`Profile::gap`]; without one (no two bands hold ink of
-/// both glyphs) the pair takes the size term only.
-fn adjustment(gap: Option<f64>, size: f64, upem: f64) -> f64 {
-    let shape = gap.map_or(0.0, |g| (GAIN * (TARGET * upem - g)).clamp(MAX_TIGHTEN * upem, MAX_LOOSEN * upem));
+/// advance moves. `gap` is the pair's [`Profile::gap`] and `stem` the face's [`stem_gap`];
+/// without a gap (no two bands hold ink of both glyphs) the pair takes the size term only.
+fn adjustment(gap: Option<f64>, stem: Option<f64>, size: f64, upem: f64) -> f64 {
+    let shape = gap.map_or(0.0, |g| (GAIN * (target(stem, upem) - g)).clamp(MAX_TIGHTEN * upem, MAX_LOOSEN * upem));
     shape + size_term(size) * upem
 }
 
@@ -205,7 +246,7 @@ pub(crate) fn kern_run(db: &ScopedFonts<'_>, run: &mut [Glyph], tracking: f64) {
         // The pair's distance as shaped (features such as `palt` change it), without tracking,
         // plus the glyphs' own x offsets; in font units.
         let adv = (a.adv - tracking + b.dx - a.dx) / a.sx;
-        let adj = adjustment(pa.gap(&pb, adv, face.upem), a.size, face.upem);
+        let adj = adjustment(pa.gap(&pb, adv, face.upem), stem_gap(db, face), a.size, face.upem);
         if adj.is_finite()
             && let Some(g) = run.get_mut(i)
         {
@@ -261,27 +302,44 @@ mod tests {
 
     #[test]
     fn adjustment_moves_part_way_to_the_target_then_adds_the_size_term() {
-        let at = |gap: Option<f64>, size: f64| adjustment(gap, size, 1000.0);
+        let at = |gap: Option<f64>, size: f64| adjustment(gap, None, size, 1000.0);
         // At 12 pt there is no size term: a pair at the target gap stays, a wider pair moves
         // GAIN of the excess in, a narrower one out, within the bounds.
-        assert!(at(Some(146.274), 12.0).abs() < 1e-9);
-        assert!((at(Some(246.274), 12.0) + 38.18).abs() < 1e-9);
-        assert!((at(Some(46.274), 12.0) - 38.18).abs() < 1e-9);
+        assert!(at(Some(139.376), 12.0).abs() < 1e-9);
+        assert!((at(Some(239.376), 12.0) + 38.18).abs() < 1e-9);
+        assert!((at(Some(39.376), 12.0) - 38.18).abs() < 1e-9);
         assert!((at(Some(1000.0), 12.0) + 120.0).abs() < 1e-9);
         assert!((at(Some(-500.0), 12.0) - 60.0).abs() < 1e-9);
-        // A stem pair such as `nn` is no reference: it moves by GAIN * (TARGET - its gap) too.
-        let nn = 165.63;
-        assert!((at(Some(nn), 12.0) - 0.3818 * (146.274 - nn)).abs() < 1e-9);
-        // The size term comes after the bounds; sizes outside 8-34 pt take the nearest end's.
+        // The size term comes after the bounds; sizes outside 8-34 pt take the nearest end's,
+        // infinities included; a size that is no number takes none.
         assert!((at(Some(1000.0), 8.0) - (-120.0 + 17.6)).abs() < 1e-9);
-        assert!((at(Some(146.274), 6.0) - 17.6).abs() < 1e-9);
-        assert!((at(Some(146.274), 10.0) - 8.8).abs() < 1e-9);
-        assert!((at(Some(146.274), 34.0) + 7.26).abs() < 1e-9);
-        assert!((at(Some(146.274), 72.0) + 7.26).abs() < 1e-9);
+        assert!((at(Some(139.376), 6.0) - 17.6).abs() < 1e-9);
+        assert!((at(Some(139.376), 10.0) - 8.8).abs() < 1e-9);
+        assert!((at(Some(139.376), 34.0) + 7.26).abs() < 1e-9);
+        assert!((at(Some(139.376), 72.0) + 7.26).abs() < 1e-9);
+        assert!((at(Some(139.376), f64::INFINITY) + 7.26).abs() < 1e-9);
+        assert!((at(Some(139.376), f64::NEG_INFINITY) - 17.6).abs() < 1e-9);
+        assert!(at(Some(139.376), f64::NAN).abs() < 1e-9);
         // No gap to measure: the size term only.
         assert!((at(None, 10.0) - 8.8).abs() < 1e-9);
         assert!(at(None, 12.0).abs() < 1e-9);
         assert!(at(None, f64::NAN).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_face_with_close_stems_has_a_lower_target() {
+        let at = |gap: f64, stem: Option<f64>| adjustment(Some(gap), stem, 12.0, 1000.0);
+        // A text face (stem gap at or above STEM_REF, or none read) keeps TARGET: a stem pair
+        // such as `nn` is no reference, it moves by GAIN * (TARGET - its gap) too.
+        for stem in [None, Some(146.274), Some(165.63), Some(f64::NAN)] {
+            assert!((at(165.63, stem) - 0.3818 * (139.376 - 165.63)).abs() < 1e-9, "{stem:?}");
+        }
+        // A heavy face whose `nn` gap is 30 below STEM_REF aims 0.6618 * 30 lower: a pair at
+        // TARGET closes, and one at the lowered target stays.
+        assert!((at(139.376, Some(116.274)) + 0.3818 * 0.6618 * 30.0).abs() < 1e-9);
+        assert!(at(139.376 - 0.6618 * 30.0, Some(116.274)).abs() < 1e-9);
+        // Scaled with the em.
+        assert!((adjustment(Some(278.752), Some(232.548), 12.0, 2000.0) + 2.0 * 0.3818 * 0.6618 * 30.0).abs() < 1e-9);
     }
 
     #[test]

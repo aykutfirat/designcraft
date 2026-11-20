@@ -984,7 +984,33 @@ fn optical_kerning_closes_open_pairs_and_leaves_stems() {
     assert!(optical > metrics + 0.5, "AV: optical {optical:.2} vs metrics {metrics:.2}");
     let (metrics, _) = set_with_kerning("HH", Kerning::Metrics);
     let (optical, _) = set_with_kerning("HH", Kerning::Optical);
-    assert!((optical - metrics).abs() > 0.1, "HH: optical {optical:.2} vs metrics {metrics:.2}");
+    assert!(optical < metrics - 0.5, "HH: optical {optical:.2} vs metrics {metrics:.2}");
+}
+
+#[test]
+fn optical_kerning_sets_a_heavy_face_closer_than_a_text_face() {
+    use designcraft_doc::Kerning;
+    // A heavy face's stems sit close (Source Serif 4 Bold: `nn` gap about 0.10 em, the text
+    // weights about 0.16): InDesign sets its letters closer than one target gap for every face
+    // would, which spread display headings wider than the frames they were designed for. At
+    // 12 pt (no size term) its `nn` opens by under 0.006 em; one target opened it by 0.017.
+    let nn = |style: &str| {
+        let (mut d, sid, _) = doc_with("nn", Rect::new(0.0, 0.0, 2000.0, 200.0), ParaAttrs::default());
+        let mut set = |k: Kerning| {
+            d.story_mut(sid).unwrap().format_chars(0..2, |f| {
+                f.over.font_family = Some("Source Serif 4".into());
+                f.over.font_style = Some(style.into());
+                f.over.size = Some(12.0);
+                f.over.kerning = Some(k);
+            });
+            let cs = compose_story(&d, sid, &ComposeOptions::default());
+            let l = &cs.frames[0].lines[0];
+            l.end_x - l.x0
+        };
+        (set(Kerning::Optical) - set(Kerning::None)) / 12.0
+    };
+    let bold = nn("Bold");
+    assert!(bold < 0.006 && bold > 0.0, "Source Serif 4 Bold nn: {bold:.4} em");
 }
 
 #[test]
