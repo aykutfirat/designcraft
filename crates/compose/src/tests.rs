@@ -932,10 +932,24 @@ fn glyph_scaling_and_letter_spacing_are_applied() {
 
 /// Width of `text` set at 48 pt with `kerning`, and the advance of each visible glyph.
 fn set_with_kerning(text: &str, kerning: designcraft_doc::Kerning) -> (f64, Vec<(char, f64)>) {
+    set_kerned(text, kerning, 48.0, 0.0, designcraft_doc::Position::Normal)
+}
+
+/// Width of `text` set at `size` pt with `kerning`, `tracking` (1/1000 em) and `position`, and
+/// the advance of each visible glyph.
+fn set_kerned(
+    text: &str,
+    kerning: designcraft_doc::Kerning,
+    size: f64,
+    tracking: f64,
+    position: designcraft_doc::Position,
+) -> (f64, Vec<(char, f64)>) {
     let (mut d, sid, _) = doc_with(text, Rect::new(0.0, 0.0, 2000.0, 200.0), ParaAttrs::default());
     d.story_mut(sid).unwrap().format_chars(0..text.len(), |f| {
-        f.over.size = Some(48.0);
+        f.over.size = Some(size);
         f.over.kerning = Some(kerning);
+        f.over.tracking = Some(tracking);
+        f.over.position = Some(position);
     });
     let cs = compose_story(&d, sid, &ComposeOptions::default());
     let l = &cs.frames[0].lines[0];
@@ -943,10 +957,18 @@ fn set_with_kerning(text: &str, kerning: designcraft_doc::Kerning) -> (f64, Vec<
     (l.end_x - l.x0, advs)
 }
 
+/// How far Optical moves `text` against no kerning at `size` pt, in em of `em` pt.
+fn optical_shift(text: &str, size: f64, position: designcraft_doc::Position, em: f64) -> f64 {
+    use designcraft_doc::Kerning;
+    let (none, _) = set_kerned(text, Kerning::None, size, 0.0, position);
+    let (optical, _) = set_kerned(text, Kerning::Optical, size, 0.0, position);
+    (optical - none) / em
+}
+
 #[test]
 fn optical_kerning_closes_open_pairs_and_leaves_stems() {
     use designcraft_doc::Kerning;
-    // `AV` and `To` set tighter than unkerned; `nn`, the reference pair, stays as the font set it.
+    // `AV` and `To` set tighter than unkerned; `nn`, a stem pair near the target gap, moves little.
     for pair in ["AV", "To", "r."] {
         let (none, _) = set_with_kerning(pair, Kerning::None);
         let (optical, _) = set_with_kerning(pair, Kerning::Optical);
@@ -955,11 +977,76 @@ fn optical_kerning_closes_open_pairs_and_leaves_stems() {
     let (none, _) = set_with_kerning("nn", Kerning::None);
     let (optical, _) = set_with_kerning("nn", Kerning::Optical);
     assert!((none - optical).abs() < 48.0 * 0.02, "nn: optical {optical:.2} vs none {none:.2}");
-    // Optical is measured, not the font's pairs: `HH` has no kern pair but its gap is wider
-    // than `nn`'s, so it closes up under Optical and not under Metrics.
+    // Optical is measured, not the font's pairs: the font kerns `AV` by -0.119 em, deeper than its
+    // outlines call for, and `HH`, which has no kern pair, still moves.
+    let (metrics, _) = set_with_kerning("AV", Kerning::Metrics);
+    let (optical, _) = set_with_kerning("AV", Kerning::Optical);
+    assert!(optical > metrics + 0.5, "AV: optical {optical:.2} vs metrics {metrics:.2}");
     let (metrics, _) = set_with_kerning("HH", Kerning::Metrics);
     let (optical, _) = set_with_kerning("HH", Kerning::Optical);
-    assert!(optical < metrics - 0.5, "HH: optical {optical:.2} vs metrics {metrics:.2}");
+    assert!((optical - metrics).abs() > 0.1, "HH: optical {optical:.2} vs metrics {metrics:.2}");
+}
+
+#[test]
+fn optical_kerning_leaves_round_apertures_open() {
+    use designcraft_doc::Position;
+    // The open side of `c`, `e`, `r` is not space to close: at text sizes InDesign sets these
+    // pairs about as the font does. Measured over a counter's depth, they used to close by up to
+    // 0.04 em and set body text about 3% narrower than InDesign.
+    for pair in ["co", "ce", "re", "ea"] {
+        let em = optical_shift(pair, 12.0, Position::Normal, 12.0);
+        assert!((-0.015..0.005).contains(&em), "{pair}: {em:.4} em");
+    }
+}
+
+#[test]
+fn optical_kerning_opens_small_type_and_closes_large_type() {
+    use designcraft_doc::Position;
+    // InDesign's Optical adds the same amount to every pair of a size: 0.0044 em per point
+    // under 12 pt, -0.00033 em per point over it, held at 8 and 34 pt.
+    let at = |size: f64| optical_shift("nn", size, Position::Normal, size);
+    let base = at(12.0);
+    for (size, term) in [(8.0, 0.0176), (10.0, 0.0088), (18.0, -0.00198), (34.0, -0.00726), (6.0, 0.0176), (48.0, -0.00726)] {
+        let got = at(size) - base;
+        assert!((got - term).abs() < 1e-6, "{size} pt: {got:.6} em, want {term}");
+    }
+}
+
+#[test]
+fn optical_size_term_follows_the_glyphs_set_size() {
+    use designcraft_doc::Position;
+    // A synthesised superscript at 20 pt is set at 58.3% (11.66 pt): its pairs take the size
+    // term of 11.66 pt, not of the paragraph's 20 pt.
+    let set = 20.0 * 0.583;
+    let sup = optical_shift("nn", 20.0, Position::Superscript, set);
+    let plain = optical_shift("nn", 20.0, Position::Normal, 20.0);
+    let want = 0.0044 * (12.0 - set) + 0.00033 * (20.0 - 12.0);
+    assert!((sup - plain - want).abs() < 1e-6, "superscript {sup:.6} vs plain {plain:.6} em");
+}
+
+#[test]
+fn optical_pair_without_shared_ink_bands_takes_the_size_term_only() {
+    use designcraft_doc::Position;
+    // An apostrophe sits above a period: no band of the em holds ink of both, so there is no gap
+    // to measure, but the pair still takes its size's term (none at 12 pt).
+    let ten = optical_shift("'.", 10.0, Position::Normal, 10.0);
+    assert!((ten - 0.0088).abs() < 1e-6, "10 pt: {ten:.6} em");
+    assert!(optical_shift("'.", 12.0, Position::Normal, 12.0).abs() < 1e-9);
+}
+
+#[test]
+fn optical_kerning_adds_tracking_on_top() {
+    use designcraft_doc::{Kerning, Position};
+    // Tracking is added to every advance after the pairs are kerned, as InDesign does. (No
+    // ligature in the text: tracking sets `fi` as two letters.)
+    let text = "Covered by your plan";
+    for tracking in [-20.0, -10.0, 10.0] {
+        let (o0, _) = set_kerned(text, Kerning::Optical, 10.0, 0.0, Position::Normal);
+        let (ot, _) = set_kerned(text, Kerning::Optical, 10.0, tracking, Position::Normal);
+        let (n0, _) = set_kerned(text, Kerning::None, 10.0, 0.0, Position::Normal);
+        let (nt, _) = set_kerned(text, Kerning::None, 10.0, tracking, Position::Normal);
+        assert!(((ot - o0) - (nt - n0)).abs() < 1e-9, "tracking {tracking}: optical {:.4} vs none {:.4}", ot - o0, nt - n0);
+    }
 }
 
 #[test]
