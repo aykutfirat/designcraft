@@ -68,6 +68,17 @@ impl Story {
         if src.text.is_empty() {
             return pos;
         }
+        // What is pasted is a copy: its tables and anchored objects are new ones that never had the
+        // `Self` ids their originals were imported with.
+        let forgotten;
+        let src = if src.holds_source_ids() {
+            let mut copy = src.clone();
+            copy.forget_source_ids();
+            forgotten = copy;
+            &forgotten
+        } else {
+            src
+        };
         // The table anchored in the paragraph at `pos` keeps its anchor wherever the paste moves it.
         let p0 = self.para_at(pos);
         let own = self.paras.get(p0).and_then(|p| p.table).and_then(|id| {

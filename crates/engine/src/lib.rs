@@ -750,4 +750,6 @@ mod tests_params;
 #[cfg(test)]
 mod tests_roots;
 #[cfg(test)]
+mod tests_source_ids;
+#[cfg(test)]
 mod tests_table;

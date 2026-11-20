@@ -226,6 +226,7 @@ fn release_compound(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 part.id = ItemId(d.alloc());
                 part.content = Content::Unassigned;
+                part.source_id.clear();
                 out.push(part.id);
                 d.insert_item(sr, part, at.map(|a| a + k))?;
             }
@@ -371,6 +372,7 @@ fn split_path(s: &mut Session, p: &Value) -> Result<Value> {
         for piece in pieces {
             let mut other = it.clone();
             other.id = ItemId(d.alloc());
+            other.forget_source_ids();
             other.path = PathData::single(piece);
             other.shape = Shape::Path;
             ids.push(other.id);

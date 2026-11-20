@@ -145,59 +145,92 @@ struct Ex<'a> {
     /// Index topic path → first serialized sort key; See / See also cross-references.
     index_topics: BTreeMap<Vec<String>, String>,
     index_xrefs: Vec<(Vec<String>, &'static str, String)>,
-    /// The `Self` every item, story and table is written under (see [`kept_source_ids`]); a table by
-    /// (story, table) id, as a table id is unique only within its story.
+    /// The `Self` every item is written under, by the item's place in the document (see [`all_items`] and
+    /// [`item_addr`]): an anchored object pasted with its text keeps its item id, and each copy is an object
+    /// of its own in the IDML. `item_self` is the one an id stands for where it is referred to (threads,
+    /// overrides).
+    item_at: HashMap<usize, String>,
     item_self: HashMap<u64, String>,
+    /// The `Self` every story and table is written under (see [`kept_source_ids`]); a table by (story,
+    /// table) id, as a table id is unique only within its story.
     story_self: HashMap<u64, String>,
     table_self: HashMap<(u64, u64), String>,
+    /// Layers, spreads and pages whose `uid(id)` spells a kept `Self`: they are numbered anew on every
+    /// import, so they give way to it (see [`Ex::layout_ref`]).
+    renumbered: HashMap<u64, String>,
     /// Every `Self` kept from the imported IDML, so a fresh id never repeats one.
     kept: HashSet<String>,
 }
 
-/// The objects that keep the `Self` id they were imported with: items, stories, and tables by (story, table)
-/// id.
+/// The objects that keep the `Self` id they were imported with: items by their place ([`item_addr`]) and
+/// id, stories, and tables by (story, table) id.
 struct KeptIds {
-    items: HashMap<u64, String>,
+    items: Vec<(usize, u64, String)>,
     stories: HashMap<u64, String>,
     tables: HashMap<(u64, u64), String>,
 }
 
-/// Every item (groups' members too) on the parent and document spreads.
+/// Where an item sits in the document being exported: its address, which names one item for as long as
+/// the export borrows the document, even when two items share an id.
+fn item_addr(it: &designcraft_doc::Item) -> usize {
+    std::ptr::from_ref(it) as usize
+}
+
+/// Every item, each where it sits: on the parent and document spreads (groups' members too), then anchored
+/// in a story's text, its tables' cells or its notes. Anchored objects are written as items too, so they
+/// take part in keeping every `Self` unique.
 fn all_items(d: &Document) -> Vec<&designcraft_doc::Item> {
-    fn walk<'b>(items: &'b [std::sync::Arc<designcraft_doc::Item>], out: &mut Vec<&'b designcraft_doc::Item>, depth: usize) {
-        if depth > 64 {
+    const MAX_DEPTH: usize = 64;
+    fn walk_item<'b>(it: &'b designcraft_doc::Item, out: &mut Vec<&'b designcraft_doc::Item>, depth: usize) {
+        if depth > MAX_DEPTH {
             return;
         }
-        for it in items {
-            out.push(it);
-            if let designcraft_doc::Content::Group { items } = &it.content {
-                walk(items, out, depth + 1);
+        out.push(it);
+        if let designcraft_doc::Content::Group { items } = &it.content {
+            for c in items {
+                walk_item(c, out, depth + 1);
             }
+        }
+    }
+    fn walk_story<'b>(st: &'b designcraft_doc::Story, out: &mut Vec<&'b designcraft_doc::Item>, depth: usize) {
+        if depth > MAX_DEPTH {
+            return;
+        }
+        for o in &st.objects {
+            walk_item(&o.item, out, depth + 1);
+        }
+        for t in st.tables.values() {
+            for c in &t.cells {
+                walk_story(&c.text, out, depth + 1);
+            }
+        }
+        for n in st.notes.iter().chain(st.endnotes.iter()) {
+            walk_story(&n.text, out, depth + 1);
         }
     }
     let mut all = Vec::new();
     for sp in d.parents.iter().chain(d.spreads.iter()) {
-        walk(&sp.items, &mut all, 0);
+        for it in &sp.items {
+            walk_item(it, &mut all, 0);
+        }
+    }
+    for st in d.stories.values() {
+        walk_story(st, &mut all, 0);
     }
     all
 }
 
 /// Which items, stories and tables keep the `Self` id they were imported with: each id is kept once, by the
-/// first object carrying it (a copy keeps its original's id only in the original), and never when it equals
-/// the id of a layer, spread or page. Every other object is written under an id that is no kept one (see
-/// [`Ex::new`]), so a document re-exported keeps its frames', stories' and tables' identity and every `Self`
+/// first object carrying it (a copy forgets its original's id, see `Item::forget_source_ids`). Every other
+/// object is written under an id that is no kept one (see [`Ex::new`]), layers, spreads and pages
+/// included, so a document re-exported keeps its frames', stories' and tables' identity and every `Self`
 /// stays unique. A table's rows, columns and cells are written under ids made from its own.
-fn kept_source_ids(d: &Document) -> KeptIds {
-    // Ids written with `uid` whatever happens: layers, spreads, pages.
-    let mut seen: HashSet<String> = d.layers.iter().map(|l| uid(l.id.0)).collect();
-    for sp in d.parents.iter().chain(d.spreads.iter()) {
-        seen.insert(uid(sp.id.0));
-        seen.extend(sp.pages.iter().map(|p| uid(p.id.0)));
-    }
-    let mut kept = KeptIds { items: HashMap::new(), stories: HashMap::new(), tables: HashMap::new() };
-    for it in all_items(d) {
+fn kept_source_ids(d: &Document, items: &[&designcraft_doc::Item]) -> KeptIds {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut kept = KeptIds { items: Vec::new(), stories: HashMap::new(), tables: HashMap::new() };
+    for it in items {
         if !it.source_id.is_empty() && seen.insert(it.source_id.clone()) {
-            kept.items.insert(it.id.0, it.source_id.clone());
+            kept.items.push((item_addr(it), it.id.0, it.source_id.clone()));
         }
     }
     for st in d.stories.values() {
@@ -216,14 +249,24 @@ fn kept_source_ids(d: &Document) -> KeptIds {
 }
 
 impl<'a> Ex<'a> {
-    /// The `Self` an item is written under.
+    /// The `Self` the item with id `id` is written under, where an item refers to another.
     fn item_ref(&self, id: u64) -> String {
         self.item_self.get(&id).cloned().unwrap_or_else(|| uid(id))
+    }
+
+    /// The `Self` item `it` (borrowed from the document) is written under.
+    fn item_self_of(&self, it: &designcraft_doc::Item) -> String {
+        self.item_at.get(&item_addr(it)).cloned().unwrap_or_else(|| self.item_ref(it.id.0))
     }
 
     /// The `Self` a story is written under.
     fn story_ref(&self, id: u64) -> String {
         self.story_self.get(&id).cloned().unwrap_or_else(|| uid(id))
+    }
+
+    /// The `Self` a layer, spread or page is written under.
+    fn layout_ref(&self, id: u64) -> String {
+        self.renumbered.get(&id).cloned().unwrap_or_else(|| uid(id))
     }
 
     /// The `Self` table `t`, written in story `story`, is written under: the one [`Ex::new`] gave it when it is
@@ -247,24 +290,33 @@ impl<'a> Ex<'a> {
             xref_sources: Vec::new(),
             index_topics: BTreeMap::new(),
             index_xrefs: Vec::new(),
+            item_at: HashMap::new(),
             item_self: HashMap::new(),
             story_self: HashMap::new(),
             table_self: HashMap::new(),
+            renumbered: HashMap::new(),
             kept: HashSet::new(),
         };
-        let kept = kept_source_ids(d);
-        ex.kept = kept.items.values().chain(kept.stories.values()).chain(kept.tables.values()).cloned().collect();
-        ex.item_self = kept.items;
+        let items = all_items(d);
+        let kept = kept_source_ids(d, &items);
+        ex.kept = kept.items.iter().map(|(_, _, s)| s).chain(kept.stories.values()).chain(kept.tables.values()).cloned().collect();
+        for (at, id, s) in kept.items {
+            ex.item_self.entry(id).or_insert_with(|| s.clone());
+            ex.item_at.insert(at, s);
+        }
         ex.story_self = kept.stories;
         ex.table_self = kept.tables;
         // The rest are written as `uid(id)` unless that is a kept id (an object made after import whose id
-        // happens to spell one), then under a fresh id. Tables always get a fresh one: their ids repeat
-        // across stories.
-        for it in all_items(d) {
-            if !ex.item_self.contains_key(&it.id.0) {
-                let id = if ex.kept.contains(&uid(it.id.0)) { ex.fresh() } else { uid(it.id.0) };
-                ex.item_self.insert(it.id.0, id);
+        // happens to spell one) or an item's id already written (a pasted anchored object), then under a
+        // fresh id. Tables always get a fresh one: their ids repeat across stories.
+        for it in &items {
+            let at = item_addr(it);
+            if ex.item_at.contains_key(&at) {
+                continue;
             }
+            let name = if ex.item_self.contains_key(&it.id.0) || ex.kept.contains(&uid(it.id.0)) { ex.fresh() } else { uid(it.id.0) };
+            ex.item_self.entry(it.id.0).or_insert_with(|| name.clone());
+            ex.item_at.insert(at, name);
         }
         for st in d.stories.values() {
             if !ex.story_self.contains_key(&st.id.0) {
@@ -276,6 +328,20 @@ impl<'a> Ex<'a> {
                     let id = ex.fresh();
                     ex.table_self.insert((st.id.0, t.id), id);
                 }
+            }
+        }
+        // Layers, spreads and pages are numbered anew on import: one whose id spells a kept `Self` takes a
+        // fresh one rather than the frame, story or table that came with that id.
+        let layout: Vec<u64> = d
+            .layers
+            .iter()
+            .map(|l| l.id.0)
+            .chain(d.parents.iter().chain(d.spreads.iter()).flat_map(|sp| std::iter::once(sp.id.0).chain(sp.pages.iter().map(|p| p.id.0))))
+            .collect();
+        for id in layout {
+            if ex.kept.contains(&uid(id)) && !ex.renumbered.contains_key(&id) {
+                let fresh = ex.fresh();
+                ex.renumbered.insert(id, fresh);
             }
         }
         ex.assign_swatch_ids();
@@ -342,13 +408,13 @@ impl<'a> Ex<'a> {
         let styles = self.styles_part();
         let mut masters = Vec::new();
         for sp in &d.parents {
-            let name = format!("MasterSpreads/MasterSpread_{}.xml", uid(sp.id.0));
+            let name = format!("MasterSpreads/MasterSpread_{}.xml", self.layout_ref(sp.id.0));
             let el = self.spread_el(sp, true);
             masters.push((name, document(&pkg_root("MasterSpread").child(el))));
         }
         let mut spreads = Vec::new();
         for (si, sp) in d.spreads.iter().enumerate() {
-            let name = format!("Spreads/Spread_{}.xml", uid(sp.id.0));
+            let name = format!("Spreads/Spread_{}.xml", self.layout_ref(sp.id.0));
             let el = self.spread_el_doc(sp, si);
             spreads.push((name, document(&pkg_root("Spread").child(el))));
         }
@@ -385,7 +451,7 @@ impl<'a> Ex<'a> {
                 let [x, y] = d.zero_point();
                 format!("{} {}", num(x), num(y))
             })
-            .attr("ActiveLayer", d.layers.first().map(|l| uid(l.id.0)).unwrap_or_else(|| "n".into()));
+            .attr("ActiveLayer", d.layers.first().map(|l| self.layout_ref(l.id.0)).unwrap_or_else(|| "n".into()));
         root.push(
             El::new("Language")
                 .attr("Self", "Language/$ID/[No Language]")
@@ -496,7 +562,7 @@ impl<'a> Ex<'a> {
                 }
             };
             let el = El::new("Layer")
-                .attr("Self", uid(l.id.0))
+                .attr("Self", self.layout_ref(l.id.0))
                 .attr("Name", &l.name)
                 .attr("Visible", bool_s(l.visible))
                 .attr("Locked", bool_s(l.locked))
@@ -546,7 +612,7 @@ impl<'a> Ex<'a> {
             if let Some(n) = s.start_number {
                 el.set("PageNumberStart", n);
             }
-            el = el.attr("Marker", &s.marker).attr("PageStart", uid(page.id.0)).attr("SectionPrefix", &s.prefix);
+            el = el.attr("Marker", &s.marker).attr("PageStart", self.layout_ref(page.id.0)).attr("SectionPrefix", &s.prefix);
             root.push(with_props(el, vec![p("PageNumberStyle", "enumeration", names::number_style_out(s.style))]));
         }
         if !self.index_topics.is_empty() || !self.index_xrefs.is_empty() {
@@ -1912,7 +1978,7 @@ impl<'a> Ex<'a> {
         let d = self.d;
         let facing = d.settings.facing_pages;
         let (ox, oy) = spread_origin(sp, facing);
-        let mut el = El::new("Spread").attr("Self", uid(sp.id.0));
+        let mut el = El::new("Spread").attr("Self", self.layout_ref(sp.id.0));
         if let (true, Some(info)) = (master, &sp.parent) {
             el.set("Name", info.label());
             el.set("NamePrefix", &info.prefix);
@@ -1942,9 +2008,9 @@ impl<'a> Ex<'a> {
             let applied = if master { based_on } else { pg.parent };
             let overrides: Vec<String> = pg.overridden.iter().map(|i| self.item_ref(i.0)).collect();
             let pe = El::new("Page")
-                .attr("Self", uid(pg.id.0))
+                .attr("Self", self.layout_ref(pg.id.0))
                 .attr("Name", name)
-                .attr("AppliedMaster", applied.map(|s| uid(s.0)).unwrap_or_else(|| "n".into()))
+                .attr("AppliedMaster", applied.map(|s| self.layout_ref(s.0)).unwrap_or_else(|| "n".into()))
                 .attr("LayoutRule", names::liquid_rule_out(pg.liquid))
                 .attr("OverrideList", overrides.join(" "))
                 .attr("GeometricBounds", format!("0 0 {} {}", num(pg.height), num(pg.width)))
@@ -1965,7 +2031,7 @@ impl<'a> Ex<'a> {
             for g in &pg.guides {
                 let vertical = g.orientation == designcraft_doc::Orientation::Vertical;
                 let mut ge = El::new("Guide")
-                    .attr("Self", format!("{}g{}", uid(pg.id.0), pe.elements().count()))
+                    .attr("Self", format!("{}g{}", self.layout_ref(pg.id.0), pe.elements().count()))
                     .attr("Orientation", if vertical { "Vertical" } else { "Horizontal" })
                     .attr("Location", num(if vertical { g.position - origin_x } else { g.position }))
                     .attr("FitToPage", bool_s(!g.spread))
@@ -1974,7 +2040,7 @@ impl<'a> Ex<'a> {
                     .attr("PageIndex", (first_page + i).to_string())
                     .attr("GuideType", if g.liquid { "Liquid" } else { "Ruler" });
                 if let Some(l) = g.layer {
-                    ge.set("ItemLayer", uid(l.0));
+                    ge.set("ItemLayer", self.layout_ref(l.0));
                 }
                 pe.push(ge);
             }
@@ -2005,7 +2071,7 @@ impl<'a> Ex<'a> {
             (_, Shape::GraphicLine) => "GraphicLine",
             _ => "Rectangle",
         };
-        let mut el = El::new(tag).attr("Self", self.item_ref(it.id.0));
+        let mut el = El::new(tag).attr("Self", self.item_self_of(it));
         if let Some(o) = it.overrides {
             el.set("OverriddenPageItem", self.item_ref(o.0));
         }
@@ -2016,7 +2082,7 @@ impl<'a> Ex<'a> {
             let len = designcraft_geom::warp::PathWarp::new(&it.path.to_bezpath(), false).length();
             el.push(
                 El::new("TextPath")
-                    .attr("Self", format!("{}tp", self.item_ref(it.id.0)))
+                    .attr("Self", format!("{}tp", self.item_self_of(it)))
                     .attr("ParentStory", self.story_ref(t.story.0))
                     .attr("PreviousTextFrame", "n")
                     .attr("NextTextFrame", "n")
@@ -2044,7 +2110,7 @@ impl<'a> Ex<'a> {
             );
         }
         el.set("Name", if it.name.is_empty() { "$ID/".to_string() } else { it.name.clone() });
-        el.set("ItemLayer", uid(it.layer.0));
+        el.set("ItemLayer", self.layout_ref(it.layer.0));
         el.set("Visible", bool_s(!it.hidden));
         el.set("Locked", bool_s(it.locked));
         el.set("Nonprinting", bool_s(it.nonprinting));
@@ -2118,7 +2184,7 @@ impl<'a> Ex<'a> {
                 } else {
                     g.set("Angle", num(gf.angle));
                 }
-                let id = self.item_ref(it.id.0);
+                let id = self.item_self_of(it);
                 for (i, (opacity, location)) in [(gf.start, 0.0), (gf.end, 100.0)].into_iter().enumerate() {
                     let mut s = El::new("OpacityGradientStop")
                         .attr("Self", format!("{id}TransparencySetting1GradientFeatherSetting1OpacityGradientStop{i}"))
