@@ -129,6 +129,8 @@ fn escape(c: char) -> Option<Piece> {
         'n' => Piece::Atom(r"\x{2028}"),
         'N' => Piece::Outside(r"[^\n]"),
         'R' => Piece::Outside(r"(?:\r\n|[\n\x0B\f\r\x{85}\x{2028}\x{2029}])"),
+        // InDesign reads `\X` as a plain X (observed: `\XX` marks "XX" in "20XX", not "0X").
+        'X' => Piece::Atom("X"),
         _ => return None,
     })
 }
@@ -455,6 +457,11 @@ mod tests {
         assert_eq!(found(r"(?>a+)b", "aab"), ["aab"]);
         assert_eq!(found(r"a++b", "aab"), ["aab"]);
         assert_eq!(found(r"\d+\K%", "50% off"), ["%"]);
+        // `\X` is a literal X in InDesign: `\XX` marks "XX" alone in "every XX months", "20XX" and
+        // "$XX" (as a grapheme cluster it would take " X", "0X" and "$X").
+        assert_eq!(found(r"\XX", "a XX b"), ["XX"]);
+        assert_eq!(found(r"\XX", "20XX $XX"), ["XX", "XX"]);
+        assert_eq!(found(r"[\X]+", "aXXb"), ["XX"]);
     }
 
     #[test]
