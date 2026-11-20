@@ -4224,13 +4224,16 @@ fn vertical_justify(ft: &mut FrameText, f: &FrameSpec, spanned: bool) {
     let ncols = if spanned { 1 } else { ft.columns.len().max(1) as u32 };
     for c in 0..ncols {
         let idx: Vec<usize> = ft.lines.iter().enumerate().filter(|(_, l)| spanned || l.column == c).map(|(i, _)| i).collect();
-        let (Some(&a), Some(_)) = (idx.first(), idx.last()) else { continue };
-        let bottom = idx.iter().map(|&i| ft.lines[i].baseline + ft.lines[i].descent).fold(f64::NEG_INFINITY, f64::max);
+        if idx.is_empty() {
+            continue;
+        }
+        // As in InDesign the space is measured from the last baseline, not from below its descent:
+        // Bottom puts that baseline on the inner bottom.
+        let bottom = idx.iter().map(|&i| ft.lines[i].baseline).fold(f64::NEG_INFINITY, f64::max);
         let space = f.area.y1 - bottom;
         if space <= 0.0 {
             continue;
         }
-        let _ = a;
         match f.opts.vertical_justification {
             VerticalJustification::Center => idx.iter().for_each(|&i| ft.lines[i].baseline += space / 2.0),
             VerticalJustification::Bottom => idx.iter().for_each(|&i| ft.lines[i].baseline += space),

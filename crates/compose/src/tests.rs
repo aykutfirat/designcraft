@@ -7002,6 +7002,28 @@ fn anchored_wrap_that_moves_its_own_anchor_terminates() {
     assert_eq!(cs.frames[0].objects.len(), 1);
 }
 
+/// Vertical justification measures the space from the last baseline, as InDesign does: Bottom
+/// puts the last baseline on the frame's inner bottom, Center splits the space below it, Justify
+/// spreads the lines down to it. (It was measured from the last line's descent.)
+#[test]
+fn vertical_justification_aligns_the_last_baseline() {
+    use designcraft_doc::VerticalJustification as V;
+    let place = |text: &str, vj: V| {
+        let (mut d, sid, fid) = doc_with(text, Rect::new(0.0, 0.0, 300.0, 100.0), ParaAttrs::default());
+        d.item_mut(fid).unwrap().text_frame_mut().unwrap().options.vertical_justification = vj;
+        let cs = compose_story(&d, sid, &ComposeOptions::default());
+        cs.frames[0].lines.iter().map(|l| l.baseline).collect::<Vec<f64>>()
+    };
+    let top = place("One line", V::Top)[0];
+    let bottom = place("One line", V::Bottom)[0];
+    assert!((bottom - 100.0).abs() < 1e-6, "Bottom: last baseline {bottom}");
+    let center = place("One line", V::Center)[0];
+    assert!((center - (top + (100.0 - top) / 2.0)).abs() < 1e-6, "Center: baseline {center}, top-aligned {top}");
+    let lines = place("One\nTwo\nThree", V::Justify);
+    assert_eq!(lines.len(), 3);
+    assert!((lines[0] - top).abs() < 1e-6 && (lines[2] - 100.0).abs() < 1e-6, "Justify: {lines:?}");
+}
+
 #[test]
 fn same_para_style_spacing_replaces_space_between_same_style_paragraphs() {
     let rect = Rect::new(0.0, 0.0, 300.0, 700.0);
