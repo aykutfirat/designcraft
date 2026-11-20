@@ -103,3 +103,63 @@ fn a_table_keeps_its_self_through_export_and_a_clash_gives_way() {
     assert_eq!(ids.len(), 2);
     assert!(ids.contains(&"tbPlans".to_string()) && !ids.contains(&layer_uid), "{ids:?}");
 }
+
+/// Every `Self` in an export, from every part of the package.
+fn all_selfs(bytes: &[u8]) -> Vec<String> {
+    let mut all = Vec::new();
+    for prefix in ["Spreads/", "MasterSpreads/", "Stories/", "designmap.xml", "Resources/"] {
+        all.extend(selfs(&zip_text(bytes, prefix)));
+    }
+    all
+}
+
+fn duplicates(all: &[String]) -> Vec<&String> {
+    let mut seen = std::collections::HashSet::new();
+    all.iter().filter(|s| !seen.insert(s.as_str())).collect()
+}
+
+/// A story copied with its table (as Duplicate does: the copy's table has the same table id, which is unique
+/// only within its story) writes the template's table `Self` once, and its rows, columns and cells once.
+#[test]
+fn a_copied_table_is_written_under_its_own_id() {
+    let story = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:Story xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="16.0">
+<Story Self="s1"><ParagraphStyleRange><CharacterStyleRange>
+<Table Self="tbPlans" HeaderRowCount="0" FooterRowCount="0"><Row Self="tbPlansRow0" Name="0"/><Column Self="tbPlansColumn0" Name="0"/><Cell Self="tbPlansi0" Name="0:0"/></Table>
+</CharacterStyleRange></ParagraphStyleRange></Story>
+</idPkg:Story>"#;
+    let mut d = import_idml_with(&fixture_with_story(story), &|_| None).unwrap();
+    let original = d.stories.values().find(|s| !s.tables.is_empty()).unwrap();
+    let mut copy = (**original).clone();
+    copy.id = designcraft_doc::StoryId(d.alloc());
+    copy.frames.clear();
+    d.stories.insert(copy.id, std::sync::Arc::new(copy));
+    let bytes = export_idml(&d);
+    let all = all_selfs(&bytes);
+    assert!(duplicates(&all).is_empty(), "duplicate Self ids {:?}", duplicates(&all));
+    assert_eq!(all.iter().filter(|s| *s == "tbPlans").count(), 1, "the original keeps the template's id");
+    let back = import_idml_with(&bytes, &|_| None).unwrap();
+    let ids: Vec<String> = back.stories.values().flat_map(|s| s.tables.values().map(|t| t.source_id.clone())).collect();
+    assert_eq!(ids.len(), 2);
+    assert_eq!(ids.iter().filter(|s| *s == "tbPlans").count(), 1, "{ids:?}");
+}
+
+/// An object made after import whose own id spells a kept `Self` (here a frame copy whose id is the one
+/// the story was imported with) is written under a fresh id: the kept one stays its original's.
+#[test]
+fn a_new_object_never_takes_a_kept_id() {
+    let mut d = import_idml_with(&fixture(), &|_| None).unwrap();
+    let mut copy = (*d.spreads[0].items[0]).clone();
+    copy.id = ItemId(d.alloc());
+    copy.source_id = String::new();
+    let spelt = crate::export::uid(copy.id.0);
+    std::sync::Arc::make_mut(&mut d.spreads[0]).items.push(std::sync::Arc::new(copy));
+    let sid = *d.stories.keys().next().unwrap();
+    d.story_mut(sid).unwrap().source_id = spelt.clone();
+    let bytes = export_idml(&d);
+    let all = all_selfs(&bytes);
+    assert!(duplicates(&all).is_empty(), "duplicate Self ids {:?}", duplicates(&all));
+    assert!(!selfs(&zip_text(&bytes, "Spreads/")).contains(&spelt), "the new frame isn't written as {spelt}");
+    let back = import_idml_with(&bytes, &|_| None).unwrap();
+    assert!(back.stories.values().any(|s| s.source_id == spelt), "the story keeps {spelt}");
+}
