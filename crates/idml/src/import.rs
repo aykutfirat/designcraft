@@ -2142,6 +2142,7 @@ impl<'r> Importer<'r> {
         let nr = rows.len().max(1);
         let nc = cols.len().max(1);
         let mut t = Table::new(id, nr, nc, 0, 0, 0.0);
+        t.source_id = e.get("Self").unwrap_or("").to_string();
         t.options.direction = if e.get("TableDirection") == Some("RightToLeftDirection") {
             designcraft_doc::TextDirection::RightToLeft
         } else {

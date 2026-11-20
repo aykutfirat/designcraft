@@ -8,7 +8,9 @@ use crate::{Result, Session};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(query "document.inspect", "Inspect Document", [], None, "{} → pages, spreads, items, stories (with overset), styles, swatches, selection", has_doc, inspect),
+        cmd!(query "document.inspect", "Inspect Document", [], None, "{} → pages, spreads, items, stories (with overset and their tables: [{id, sourceId?, rows, columns}]), styles, swatches, selection", has_doc, inspect),
+        cmd!(query "app.capabilities", "Capabilities", [], None,
+            "{} → {capabilities: [name]}: the features this build has that a client may probe before relying on them (story.layout.cells: table cells per printed part; table.sourceId: an imported table's IDML Self)", always, |_, _| Ok(json!({"capabilities": crate::CAPABILITIES}))),
         cmd!(query "app.links", "Community & Project Links", [], None,
             "{} → {discord, website, appPage, github, issues} (ArtCraft Discord, website, DesignCraft page and repository)", always, |_, _| Ok(crate::links::all())),
         cmd!(query "document.list", "List Documents", [], None, "{}", always, |s, _| {
@@ -71,6 +73,22 @@ fn item_json(it: &Item) -> Value {
     v
 }
 
+/// A story's tables in story order: id, the IDML `Self` it was imported with, and its grid size.
+fn story_tables(story: &designcraft_doc::Story) -> Vec<Value> {
+    let mut tables: Vec<(Option<usize>, &designcraft_doc::Table)> = story.tables.values().map(|t| (story.table_anchor(t.id), t.as_ref())).collect();
+    tables.sort_by_key(|(at, t)| (at.unwrap_or(usize::MAX), t.id));
+    tables
+        .into_iter()
+        .map(|(_, t)| {
+            let mut v = json!({"id": t.id, "rows": t.nrows(), "columns": t.ncols()});
+            if !t.source_id.is_empty() {
+                v["sourceId"] = json!(t.source_id);
+            }
+            v
+        })
+        .collect()
+}
+
 fn inspect(s: &mut Session, _p: &Value) -> Result<Value> {
     let st = s.doc()?;
     let d = &st.doc;
@@ -98,7 +116,7 @@ fn inspect(s: &mut Session, _p: &Value) -> Result<Value> {
             let cs = s.cache.get(d, story.id, None);
             let preview: String = story.text.chars().take(80).collect();
             json!({"id": story.id.0, "frames": story.frames.iter().map(|f| f.0).collect::<Vec<_>>(), "length": story.len(), "paragraphs": story.paras.len(),
-                "overset": cs.overset_at.is_some(), "lines": cs.line_count(), "preview": preview})
+                "overset": cs.overset_at.is_some(), "lines": cs.line_count(), "preview": preview, "tables": story_tables(story)})
         })
         .collect();
     Ok(json!({

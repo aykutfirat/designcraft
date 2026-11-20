@@ -16,7 +16,7 @@ const MAX_RANGES: usize = 10_000;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![cmd!(query "story.layout", "Story Layout", [], None,
-        "{story? | frame?, lines?: true, ranges?: [[start, end] story bytes]} → {story, length, overset: byte|null, frames: [{id, page}], lines: [{frame, page, column, para, range: [start, end], baseline, rect, slot, hyphenated, brokenWord, keepViolation, table?}], tables: [{table, anchor, frame, page, rect, first, last}], keepViolations: [{para, reason}], ranges: [{range, rects: [{frame, page, rect}]}]}; page is the 0-based document page, positions are points from that page's top-left corner, rect is a line's ink extent (start to end of its text, ascent to descent), slot the room it was set in (column or wrap segment), table the id of the table a glyph-less table line holds",
+        "{story? | frame?, lines?: true, cells?: true, ranges?: [[start, end] story bytes]} → {story, length, overset: byte|null, frames: [{id, page}], lines: [{frame, page, column, para, range: [start, end], baseline, rect, slot, hyphenated, brokenWord, keepViolation, table?}], tables: [{table, sourceId?, anchor, frame, page, rect, first, last, cells?: [{row, column, page, rect, repeated?}]}], keepViolations: [{para, reason}], ranges: [{range, rects: [{frame, page, rect}]}]}; page is the 0-based document page, positions are points from that page's top-left corner, rect is a line's ink extent (start to end of its text, ascent to descent), slot the room it was set in (column or wrap segment), table the id of the table a glyph-less table line holds. A table entry is the part of the table one frame column shows (a table split over frames or pages has one per part), sourceId the table's Self in the IDML it was imported from; its cells are the ones that part prints, each once by its top-left grid position (a merged cell's rect covers its span), repeated when it is a header or footer row printed again in a continued part",
         has_doc, run)]
 }
 
@@ -63,7 +63,16 @@ fn range_rects(ft: &FrameText, start: usize, end: usize) -> Vec<Rect> {
     out
 }
 
-fn layout(d: &Document, sid: StoryId, cs: &ComposedStory, lines: bool, ranges: &[(usize, usize)]) -> Value {
+/// What [`layout`] reports besides tables and keep violations.
+struct Want<'a> {
+    lines: bool,
+    cells: bool,
+    ranges: &'a [(usize, usize)],
+}
+
+fn layout(d: &Document, sid: StoryId, cs: &ComposedStory, want: &Want) -> Value {
+    let story = d.story(sid);
+    let source_of = |table: u64| story.and_then(|st| st.tables.get(&table)).map(|t| t.source_id.as_str()).filter(|s| !s.is_empty());
     let places: Vec<Option<Placement>> = cs.frames.iter().map(|ft| placement(d, ft.frame)).collect();
     let page_of = |i: usize| places.get(i).and_then(|p| p.as_ref()).and_then(|p| p.page);
     let to_page = |i: usize, r: Rect| places.get(i).and_then(|p| p.as_ref()).map_or(r, |p| p.xf.transform_rect_bbox(r));
@@ -72,10 +81,28 @@ fn layout(d: &Document, sid: StoryId, cs: &ComposedStory, lines: bool, ranges: &
     let mut tables = Vec::new();
     for (i, ft) in cs.frames.iter().enumerate() {
         for t in &ft.tables {
-            tables.push(json!({"table": t.table, "anchor": t.anchor, "frame": ft.frame.0, "page": page_of(i),
-                "rect": r4(to_page(i, t.rect)), "first": t.first, "last": t.last}));
+            let mut v = json!({"table": t.table, "anchor": t.anchor, "frame": ft.frame.0, "page": page_of(i),
+                "rect": r4(to_page(i, t.rect)), "first": t.first, "last": t.last});
+            if let Some(src) = source_of(t.table) {
+                v["sourceId"] = json!(src);
+            }
+            if want.cells {
+                let cells: Vec<Value> = t
+                    .cells
+                    .iter()
+                    .map(|c| {
+                        let mut cv = json!({"row": c.row, "column": c.col, "page": page_of(i), "rect": r4(to_page(i, c.rect))});
+                        if c.repeated {
+                            cv["repeated"] = json!(true);
+                        }
+                        cv
+                    })
+                    .collect();
+                v["cells"] = json!(cells);
+            }
+            tables.push(v);
         }
-        if !lines {
+        if !want.lines {
             continue;
         }
         for (li, l) in ft.lines.iter().enumerate() {
@@ -98,7 +125,8 @@ fn layout(d: &Document, sid: StoryId, cs: &ComposedStory, lines: bool, ranges: &
             line_out.push(v);
         }
     }
-    let range_out: Vec<Value> = ranges
+    let range_out: Vec<Value> = want
+        .ranges
         .iter()
         .map(|&(a, b)| {
             let rects: Vec<Value> = cs
@@ -116,7 +144,7 @@ fn layout(d: &Document, sid: StoryId, cs: &ComposedStory, lines: bool, ranges: &
         "story": sid.0, "length": cs.text_len, "overset": cs.overset_at, "frames": frames, "tables": tables,
         "keepViolations": keeps, "ranges": range_out,
     });
-    if lines {
+    if want.lines {
         out["lines"] = json!(line_out);
     }
     out
@@ -144,13 +172,14 @@ fn ranges_param(p: &Value) -> Result<Vec<(usize, usize)>> {
 fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let sid = super::text::story_of(s, p).ok_or_else(|| bad("story.layout", "no story: give `story` or `frame`"))?;
     let lines = p.get("lines").and_then(Value::as_bool).unwrap_or(true);
+    let cells = p.get("cells").and_then(Value::as_bool).unwrap_or(true);
     let ranges = ranges_param(p)?;
     let st = s.doc()?;
     if st.doc.story(sid).is_none() {
         return Err(designcraft_doc::DocError::NoStory(sid).into());
     }
     let cs = s.cache.get(&st.doc, sid, None);
-    Ok(layout(&st.doc, sid, &cs, lines, &ranges))
+    Ok(layout(&st.doc, sid, &cs, &Want { lines, cells, ranges: &ranges }))
 }
 
 #[cfg(test)]
@@ -241,5 +270,98 @@ mod tests {
 
         assert!(s.execute("story.layout", &json!({"story": t["story"], "ranges": [[5, 2]]})).is_err());
         assert!(s.execute("story.layout", &json!({"story": 99999})).is_err());
+    }
+
+    fn rect(v: &Value) -> [f64; 4] {
+        let a: Vec<f64> = v.as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
+        [a[0], a[1], a[2], a[3]]
+    }
+
+    /// A table threaded over frames on two pages: a table entry per part, each with the cells it
+    /// prints (row, column, page, rect in that page's space, inside the part's box), the header row
+    /// printed again in the continued part marked repeated, and every body cell printed once.
+    #[test]
+    fn a_table_split_over_pages_gives_each_part_its_cells() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"pages": 2, "facingPages": false})).unwrap();
+        let a = s.execute("frame.create", &json!({"rect": [72, 72, 400, 300], "content": "text", "text": "", "caret": false})).unwrap();
+        let (si, pi) = s.doc().unwrap().doc.page_loc(1).unwrap();
+        let p1 = s.doc().unwrap().doc.spreads[si].pages[pi].bounds();
+        let b = s
+            .execute(
+                "frame.create",
+                &json!({"spread": si, "rect": [p1.x0 + 100.0, p1.y0 + 50.0, p1.x0 + 428.0, p1.y0 + 600.0], "content": "text", "caret": false}),
+            )
+            .unwrap();
+        s.execute("text.thread", &json!({"from": a["id"], "to": b["id"]})).unwrap();
+        let story = layout(&mut s, json!({"frame": a["id"], "lines": false}))["story"].clone();
+        s.execute("text.select", &json!({"story": story, "anchor": 0, "focus": 0})).unwrap();
+        let tid = s.execute("table.insert", &json!({"rows": 10, "cols": 3, "headerRows": 1})).unwrap()["table"].clone();
+        s.execute("table.setRowHeight", &json!({"story": story, "table": tid, "rows": [0, 10], "height": 40, "mode": "exactly"})).unwrap();
+
+        let out = layout(&mut s, json!({"story": story, "lines": false}));
+        let parts = out["tables"].as_array().unwrap();
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        assert_eq!((parts[0]["page"].clone(), parts[1]["page"].clone()), (json!(0), json!(1)));
+        assert_eq!((parts[0]["frame"].clone(), parts[1]["frame"].clone()), (a["id"].clone(), b["id"].clone()));
+        assert!(parts.iter().all(|t| t["table"] == tid && t.get("sourceId").is_none()), "a table made here has no source id");
+        let mut seen = std::collections::BTreeMap::new();
+        for t in parts {
+            let bx = rect(&t["rect"]);
+            let cells = t["cells"].as_array().unwrap();
+            assert!(!cells.is_empty());
+            for c in cells {
+                assert_eq!(c["page"], t["page"]);
+                let r = rect(&c["rect"]);
+                assert!(r[0] >= bx[0] - 0.01 && r[2] <= bx[2] + 0.01 && r[1] >= bx[1] - 0.01 && r[3] <= bx[3] + 0.01, "{c} in {bx:?}");
+                assert!((r[3] - r[1] - 40.0).abs() < 0.01, "an exact row is 40pt: {c}");
+                let (row, col) = (c["row"].as_u64().unwrap(), c["column"].as_u64().unwrap());
+                if c.get("repeated").is_some() {
+                    assert_eq!((row, c["repeated"].clone(), t["page"].clone()), (0, json!(true), json!(1)), "only the header repeats");
+                } else {
+                    *seen.entry((row, col)).or_insert(0) += 1;
+                }
+            }
+            // The header leads each part.
+            assert_eq!(cells[0]["row"], 0, "{t}");
+        }
+        assert_eq!(seen.len(), 11 * 3, "every cell of the 11 rows printed");
+        assert!(seen.values().all(|n| *n == 1), "each once");
+        // Page space: the second part sits in frame B, measured from page 2's corner.
+        let second = rect(&parts[1]["cells"][0]["rect"]);
+        assert!((second[0] - 100.0).abs() < 1.0 && (second[1] - 50.0).abs() < 8.0, "{second:?}");
+        // cells: false leaves them out.
+        let out = layout(&mut s, json!({"story": story, "lines": false, "cells": false}));
+        assert!(out["tables"][0].get("cells").is_none());
+    }
+
+    /// A table opened from IDML reports the `Self` it was imported with in story.layout, table.get
+    /// and document.inspect, and the build says so in app.capabilities.
+    #[test]
+    fn an_imported_table_reports_its_idml_self() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        let t = s.execute("frame.create", &json!({"rect": [72, 72, 500, 500], "content": "text", "text": "", "caret": false})).unwrap();
+        s.execute("text.select", &json!({"story": t["story"], "anchor": 0, "focus": 0})).unwrap();
+        s.execute("table.insert", &json!({"rows": 2, "cols": 2})).unwrap();
+        let b64 = s.execute("file.exportIdml", &json!({})).unwrap()["base64"].as_str().unwrap().to_string();
+        s.execute("file.openIdml", &json!({"base64": b64, "name": "again.idml"})).unwrap();
+        let ins = s.execute("document.inspect", &json!({})).unwrap();
+        let story = ins["stories"].as_array().unwrap().iter().find(|x| !x["tables"].as_array().unwrap().is_empty()).unwrap().clone();
+        let table = &story["tables"][0];
+        let src = table["sourceId"].as_str().expect("an imported table's Self").to_string();
+        assert!(!src.is_empty());
+        assert_eq!((table["rows"].clone(), table["columns"].clone()), (json!(2), json!(2)));
+        let out = layout(&mut s, json!({"story": story["id"], "lines": false}));
+        assert_eq!(out["tables"][0]["sourceId"], json!(src));
+        assert_eq!(out["tables"][0]["table"], table["id"]);
+        assert_eq!(out["tables"][0]["cells"].as_array().unwrap().len(), 4);
+        let got = s.execute("table.get", &json!({"story": story["id"], "table": table["id"]})).unwrap();
+        assert_eq!(got["sourceId"], json!(src));
+
+        let caps = s.execute("app.capabilities", &json!({})).unwrap();
+        let names: Vec<&str> = caps["capabilities"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+        assert!(names.contains(&"story.layout.cells") && names.contains(&"table.sourceId"), "{names:?}");
+        assert!(crate::capabilities::has("table.sourceId") && !crate::capabilities::has("nothing"));
     }
 }
