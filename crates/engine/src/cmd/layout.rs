@@ -76,6 +76,15 @@ fn adjust_layout(d: &mut designcraft_doc::Document, before: &[(designcraft_doc::
 }
 
 /// Horizontal distance from `x` to a margin box (0 inside).
+/// A page command's `sideChange`: what the objects of a page that changes side do (default: they
+/// keep their place on the page).
+fn side_change(cmd: &str, p: &Value) -> Result<designcraft_doc::build::SideChange> {
+    match p.get("sideChange") {
+        None | Some(Value::Null) => Ok(designcraft_doc::build::SideChange::KeepOffset),
+        Some(v) => serde_json::from_value(v.clone()).map_err(|_| bad(cmd, "sideChange: keepOffset or outerEdge")),
+    }
+}
+
 fn dist(r: designcraft_geom::Rect, x: f64) -> f64 {
     if x < r.x0 {
         r.x0 - x
@@ -112,16 +121,17 @@ pub fn specs() -> Vec<CommandSpec> {
             "Insert Pages…",
             ["Layout", "Pages"],
             Some("Cmd+Shift+P"),
-            "{count?: 1, after?: page index (default: last), parent?: id|\"A-Parent\"|\"A\"|null}",
+            "{count?: 1, after?: page index (default: last), parent?: id|\"A-Parent\"|\"A\"|null, sideChange?: keepOffset (default) | outerEdge} — sideChange: what a facing page's objects across its left or right edge do when the page changes side. keepOffset: they keep their place on the page (art off a right page's outer edge then hangs over the spine). outerEdge: an object across (or beyond) one of those edges keeps crossing that same edge by the same amount, outer stays outer and spine stays spine: reflected across the page's centre line, art mirrored, pictures, text frames and groups holding them only moved, text wrap sides and left/right offsets swapped; objects within the page's width or across both edges stay put; right after any number of inserts and deletes",
             has_doc,
             |s, p| {
+                let side = side_change("layout.pages.insert", p)?;
                 let count = p.get("count").and_then(Value::as_u64).unwrap_or(1).clamp(1, 9999) as usize;
                 let st = s.doc()?;
                 let n = st.doc.page_count();
                 let after = p.get("after").and_then(Value::as_u64).map(|v| usize::try_from(v).unwrap_or(usize::MAX)).unwrap_or(n.saturating_sub(1));
                 let parent = parent_ref("layout.pages.insert", &st.doc, p.get("parent"))?.unwrap_or_else(|| st.doc.parents.first().map(|x| x.id));
                 s.edit(|d, _| {
-                    let ids = d.insert_pages(Some(after), count, parent)?;
+                    let ids = d.insert_pages_with(Some(after), count, parent, side)?;
                     Ok(json!({"pages": ids.len(), "total": d.page_count()}))
                 })
             }
@@ -150,27 +160,45 @@ pub fn specs() -> Vec<CommandSpec> {
                 })
             }
         ),
-        cmd!("layout.pages.delete", "Delete Pages", ["Layout", "Pages"], None, "{pages: [index]}", has_doc, |s, p| {
-            let pages: Vec<usize> = p
-                .get("pages")
-                .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_u64).map(|v| v as usize).collect())
-                .unwrap_or_default();
-            s.edit(|d, sel| {
-                d.delete_pages(&pages)?;
-                sel.items.retain(|i| d.item(*i).is_some());
-                sel.text = sel.text.filter(|t| d.story(t.story).is_some());
-                ok()
-            })
-        }),
-        cmd!("layout.pages.move", "Move Pages…", ["Layout", "Pages"], None, "{from, to}", has_doc, |s, p| {
-            let from = p.get("from").and_then(Value::as_u64).ok_or_else(|| bad("layout.pages.move", "missing from"))? as usize;
-            let to = p.get("to").and_then(Value::as_u64).ok_or_else(|| bad("layout.pages.move", "missing to"))? as usize;
-            s.edit(|d, _| {
-                d.move_page(from, to)?;
-                ok()
-            })
-        }),
+        cmd!(
+            "layout.pages.delete",
+            "Delete Pages",
+            ["Layout", "Pages"],
+            None,
+            "{pages: [index], sideChange?: keepOffset (default) | outerEdge (as layout.pages.insert)}",
+            has_doc,
+            |s, p| {
+                let side = side_change("layout.pages.delete", p)?;
+                let pages: Vec<usize> = p
+                    .get("pages")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_u64).map(|v| v as usize).collect())
+                    .unwrap_or_default();
+                s.edit(|d, sel| {
+                    d.delete_pages_with(&pages, side)?;
+                    sel.items.retain(|i| d.item(*i).is_some());
+                    sel.text = sel.text.filter(|t| d.story(t.story).is_some());
+                    ok()
+                })
+            }
+        ),
+        cmd!(
+            "layout.pages.move",
+            "Move Pages…",
+            ["Layout", "Pages"],
+            None,
+            "{from, to, sideChange?: keepOffset (default) | outerEdge (as layout.pages.insert)}",
+            has_doc,
+            |s, p| {
+                let side = side_change("layout.pages.move", p)?;
+                let from = p.get("from").and_then(Value::as_u64).ok_or_else(|| bad("layout.pages.move", "missing from"))? as usize;
+                let to = p.get("to").and_then(Value::as_u64).ok_or_else(|| bad("layout.pages.move", "missing to"))? as usize;
+                s.edit(|d, _| {
+                    d.move_page_with(from, to, side)?;
+                    ok()
+                })
+            }
+        ),
         cmd!(
             "layout.pages.duplicateSpread",
             "Duplicate Spread",
@@ -352,7 +380,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Document Setup…",
             ["File"],
             Some("Cmd+Alt+P"),
-            "{width?, height?, pages?: count, startPage?: n, facingPages?, binding?: leftToRight|rightToLeft, intent?: print|web|mobile, margins?: n | {top, bottom, inside, outside} (every page and parent page), bleed?, slug?: n | [top, bottom, inside, outside], adjustLayout?: bool (objects follow the new page size and margins)} → the document setup (margins: the first page's)",
+            "{width?, height?, pages?: count, startPage?: n, facingPages?, binding?: leftToRight|rightToLeft, intent?: print|web|mobile, margins?: n | {top, bottom, inside, outside} (every page and parent page), bleed?, slug?: n | [top, bottom, inside, outside], adjustLayout?: bool (objects follow the new page size and margins), sideChange?: keepOffset (default) | outerEdge (pages that change side with pages, startPage or binding: as layout.pages.insert)} → the document setup (margins: the first page's)",
             has_doc,
             |s, p| {
                 let p = p.clone();
@@ -390,6 +418,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let intent: Option<designcraft_doc::Intent> = p.get("intent").and_then(|v| serde_json::from_value(v.clone()).ok());
                 let pages = p.get("pages").and_then(Value::as_u64).map(|n| n.clamp(1, 9999) as usize);
                 let adjust = p.get("adjustLayout").and_then(Value::as_bool).unwrap_or(false);
+                let side = side_change("layout.documentSetup", &p)?;
                 s.edit(|d, _| {
                     let before = adjust.then(|| margin_boxes(d));
                     if let Some(f) = p.get("facingPages").and_then(Value::as_bool) {
@@ -431,9 +460,9 @@ pub fn specs() -> Vec<CommandSpec> {
                         let have = d.page_count();
                         if n > have {
                             let parent = d.page_loc(have - 1).and_then(|(si, pi)| d.spreads[si].pages[pi].parent);
-                            d.insert_pages(Some(have - 1), n - have, parent)?;
+                            d.insert_pages_with(Some(have - 1), n - have, parent, side)?;
                         } else if n < have {
-                            d.delete_pages(&(n..have).collect::<Vec<_>>())?;
+                            d.delete_pages_with(&(n..have).collect::<Vec<_>>(), side)?;
                         }
                     }
                     let w = p.get("width").and_then(Value::as_f64);
@@ -473,7 +502,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         d.unmark_matching_local_margins();
                         d.sync_parent_margins();
                     }
-                    d.repaginate();
+                    d.repaginate_with(side);
                     if let Some(b) = before {
                         adjust_layout(d, &b);
                     }
@@ -573,7 +602,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Numbering & Section Options…",
             ["Layout"],
             None,
-            "{page (1-based; starts a section there), startNumber?: n (1–99999)|null (continue), style?: arabic|upperRoman|lowerRoman|upperLetters|lowerLetters|arabicLeadingZero|arabicThreeDigits|arabicFourDigits|kanji, prefix? (up to 8 characters; no + or comma), includePrefix?, marker?, remove?: bool}",
+            "{page (1-based; starts a section there), startNumber?: n (1–99999)|null (continue), style?: arabic|upperRoman|lowerRoman|upperLetters|lowerLetters|arabicLeadingZero|arabicThreeDigits|arabicFourDigits|kanji, prefix? (up to 8 characters; no + or comma), includePrefix?, marker?, remove?: bool, sideChange?: keepOffset (default) | outerEdge (pages that change side: as layout.pages.insert)}",
             has_doc,
             |s, p| {
                 let edit = SectionEdit::parse("layout.section", s, p)?;
@@ -1015,6 +1044,8 @@ struct SectionEdit {
     prefix: Option<String>,
     include_prefix: Option<bool>,
     marker: Option<String>,
+    /// What the objects of pages that change side do.
+    side: designcraft_doc::build::SideChange,
 }
 
 impl SectionEdit {
@@ -1049,6 +1080,7 @@ impl SectionEdit {
             prefix,
             include_prefix: p.get("includePrefix").and_then(Value::as_bool),
             marker: p.get("marker").and_then(Value::as_str).map(str::to_string),
+            side: side_change(cmd, p)?,
         })
     }
 
@@ -1058,7 +1090,7 @@ impl SectionEdit {
         if self.remove && start != 0 {
             d.sections.retain(|x| x.start != start);
             // The pages after it follow the previous section's numbers again.
-            d.repaginate();
+            d.repaginate_with(self.side);
             return;
         }
         let mut sec = d.sections.iter().find(|x| x.start == start).cloned().unwrap_or(designcraft_doc::Section {
@@ -1088,7 +1120,7 @@ impl SectionEdit {
         d.sections.push(sec);
         d.sections.sort_by_key(|x| x.start);
         // Facing pages take their sides from their numbers: odd on the right.
-        d.repaginate();
+        d.repaginate_with(self.side);
     }
 }
 

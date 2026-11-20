@@ -289,8 +289,15 @@ impl Document {
     /// Items move with the page their centre is on. Spreads with `allow_shuffle == false` are kept.
     /// Facing pages take their side from their page number, as InDesign shuffles them: an odd
     /// number is a right page (a left page bound right to left), so a section that starts at 1 on
-    /// a left page moves it to the right and the pages after it follow.
+    /// a left page moves it to the right and the pages after it follow. Items keep their place on
+    /// their page ([`SideChange::KeepOffset`]).
     pub fn repaginate(&mut self) {
+        self.repaginate_with(SideChange::KeepOffset);
+    }
+
+    /// [`Document::repaginate`], with `side` saying what a page's items past its outer edge do
+    /// when the page changes side.
+    pub fn repaginate_with(&mut self, side: SideChange) {
         let odd: Vec<bool> = (0..self.page_count()).map(|i| self.page_number(i) % 2 == 1).collect();
         // Collect pages with their items (items in page-relative coordinates) and their numbers' parity.
         let mut pages: Vec<(Page, Vec<Arc<Item>>)> = Vec::new();
@@ -363,7 +370,12 @@ impl Document {
                 // section from its start number (Document Setup › Start Page # included).
                 // Bound right to left, odd pages are left pages and spreads start on the right.
                 let odd = parity.get(i).copied().unwrap_or(i % 2 == 0);
+                let was = p.side;
                 p.side = if odd != rtl { PageSide::Right } else { PageSide::Left };
+                let items = match side {
+                    SideChange::OuterEdge if was != p.side => items.into_iter().map(|it| follow_outer_edge(it, p.width, was, p.side)).collect(),
+                    _ => items,
+                };
                 let starts = if rtl { PageSide::Right } else { PageSide::Left };
                 // A right page closes its spread, so two right pages in a row (a section restart
                 // at an even position) never share one.
@@ -404,6 +416,11 @@ impl Document {
 
     /// Insert `count` pages after absolute page `after` (None = at the start), using `parent`.
     pub fn insert_pages(&mut self, after: Option<usize>, count: usize, parent: Option<SpreadId>) -> Result<Vec<PageId>> {
+        self.insert_pages_with(after, count, parent, SideChange::KeepOffset)
+    }
+
+    /// [`Document::insert_pages`], with `side` saying what the items of a page that changes side do.
+    pub fn insert_pages_with(&mut self, after: Option<usize>, count: usize, parent: Option<SpreadId>, side: SideChange) -> Result<Vec<PageId>> {
         if count == 0 {
             return Ok(vec![]);
         }
@@ -432,27 +449,38 @@ impl Document {
                 let mut sp = Spread { id, pages: new_pages, items: vec![], parent: None, allow_shuffle: true };
                 sp.relayout();
                 self.spreads.insert(si, Arc::new(sp));
-                self.repaginate();
+                self.repaginate_with(side);
                 return Ok(ids);
             }
             l => l,
         };
         match loc {
-            Some((si, pi)) => {
-                let sp = Arc::make_mut(&mut self.spreads[si]);
-                let x = sp.pages[pi].x;
-                let w: f64 = new_pages.iter().map(|p| p.width).sum();
-                // Shift items right of the insertion point.
-                for it in &mut sp.items {
-                    if it.bounds().center().x >= x {
-                        let it = Arc::make_mut(it);
-                        it.xf = Affine::translate((w, 0.0)) * it.xf;
+            Some((si, pi)) if self.spreads.get(si).is_some_and(|sp| sp.allow_shuffle) => {
+                // Split the spread before page `pi` and put the new pages between the parts, each
+                // part with its pages' items. Spliced into one spread, an item hanging off a page's
+                // edge could have its centre over a new page beside it and move onto it.
+                let back_id = SpreadId(self.alloc());
+                let mid_id = SpreadId(self.alloc());
+                let sp = Arc::unwrap_or_clone(self.spreads.remove(si));
+                let (front, back) = split_spread(sp, pi, back_id);
+                let mut mid = Spread { id: mid_id, pages: new_pages, items: vec![], parent: None, allow_shuffle: true };
+                mid.relayout();
+                let mut at = si;
+                for part in [front, mid, back] {
+                    if !part.pages.is_empty() {
+                        self.spreads.insert(at, Arc::new(part));
+                        at += 1;
                     }
                 }
-                for (k, p) in new_pages.into_iter().enumerate() {
-                    sp.pages.insert(pi + k, p);
-                }
-                sp.relayout();
+            }
+            Some((si, pi)) => {
+                // A spread that doesn't shuffle takes the pages in; the items of the pages from
+                // `pi` on move with their pages.
+                edit_pages(Arc::make_mut(&mut self.spreads[si]), |pages| {
+                    for (k, p) in new_pages.into_iter().enumerate() {
+                        pages.insert(pi + k, p);
+                    }
+                });
             }
             None => {
                 let id = SpreadId(self.alloc());
@@ -461,7 +489,7 @@ impl Document {
                 self.spreads.push(Arc::new(sp));
             }
         }
-        self.repaginate();
+        self.repaginate_with(side);
         Ok(ids)
     }
 
@@ -475,6 +503,11 @@ impl Document {
 
     /// Delete absolute pages (items whose centre is on a deleted page are deleted too).
     pub fn delete_pages(&mut self, pages: &[usize]) -> Result<()> {
+        self.delete_pages_with(pages, SideChange::KeepOffset)
+    }
+
+    /// [`Document::delete_pages`], with `side` saying what the items of a page that changes side do.
+    pub fn delete_pages_with(&mut self, pages: &[usize], side: SideChange) -> Result<()> {
         if pages.len() >= self.page_count() {
             return Err(DocError::Invalid("a document needs at least one page".into()));
         }
@@ -493,26 +526,32 @@ impl Document {
         for id in remove_items {
             let _ = self.remove_item(id);
         }
-        for &(si, pi) in doomed.iter().rev() {
-            let sp = Arc::make_mut(&mut self.spreads[si]);
-            let w = sp.pages[pi].width;
-            let x = sp.pages[pi].x;
-            sp.pages.remove(pi);
-            for it in &mut sp.items {
-                if it.bounds().center().x >= x + w {
-                    let it = Arc::make_mut(it);
-                    it.xf = Affine::translate((-w, 0.0)) * it.xf;
-                }
+        // The items of the pages that stay move with their pages.
+        for (si, sp) in self.spreads.iter_mut().enumerate() {
+            let gone: Vec<usize> = doomed.iter().filter(|(s, _)| *s == si).map(|(_, pi)| *pi).collect();
+            if gone.is_empty() {
+                continue;
             }
-            sp.relayout();
+            edit_pages(Arc::make_mut(sp), |pages| {
+                for pi in gone.into_iter().rev() {
+                    if pi < pages.len() {
+                        pages.remove(pi);
+                    }
+                }
+            });
         }
         self.spreads.retain(|s| !s.pages.is_empty());
-        self.repaginate();
+        self.repaginate_with(side);
         Ok(())
     }
 
     /// Move absolute page `from` so it ends up at index `to` (items travel with it).
     pub fn move_page(&mut self, from: usize, to: usize) -> Result<()> {
+        self.move_page_with(from, to, SideChange::KeepOffset)
+    }
+
+    /// [`Document::move_page`], with `side` saying what the items of a page that changes side do.
+    pub fn move_page_with(&mut self, from: usize, to: usize, side: SideChange) -> Result<()> {
         let n = self.page_count();
         if from >= n || to >= n {
             return Err(DocError::NoPage(from.max(to)));
@@ -520,14 +559,27 @@ impl Document {
         if from == to {
             return Ok(());
         }
-        // Flatten to single-page spreads, reorder, repaginate.
+        // Flatten to single-page spreads, reorder, repaginate. Each page keeps its side through
+        // the flattening, so the last step sees which pages changed side.
+        let sides: BTreeMap<PageId, PageSide> = self.spreads.iter().flat_map(|sp| sp.pages.iter().map(|p| (p.id, p.side))).collect();
         let facing = self.settings.facing_pages;
         self.settings.facing_pages = false;
         self.repaginate();
+        // A spread that doesn't shuffle stays whole, so there can be fewer spreads than pages.
+        if from >= self.spreads.len() || to >= self.spreads.len() {
+            self.settings.facing_pages = facing;
+            self.repaginate();
+            return Err(DocError::NoPage(from.max(to)));
+        }
         let sp = self.spreads.remove(from);
         self.spreads.insert(to, sp);
+        for sp in &mut self.spreads {
+            for p in &mut Arc::make_mut(sp).pages {
+                p.side = sides.get(&p.id).copied().unwrap_or(p.side);
+            }
+        }
         self.settings.facing_pages = facing;
-        self.repaginate();
+        self.repaginate_with(side);
         Ok(())
     }
 
@@ -756,6 +808,156 @@ impl Document {
 
 /// Deepest `based_on` chain followed.
 pub const MAX_PARENT_DEPTH: usize = 64;
+
+/// What a page's objects that cross or pass its left or right edge do when the page changes
+/// side: a facing-pages document repaginated after pages were inserted, deleted or moved, or
+/// after a section changed its page numbers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SideChange {
+    /// Every object keeps its place on its page, as InDesign shuffles pages: art that hung off a
+    /// right page's outer edge then hangs over the spine onto the facing page.
+    #[default]
+    #[serde(alias = "keep")]
+    KeepOffset,
+    /// An object across one of the page's left and right edges (or on the pasteboard beyond one)
+    /// keeps crossing that same edge, by the same amount: outer stays outer, spine stays spine.
+    /// The object is reflected across the page's vertical centre line: art that holds no picture
+    /// and no text is mirrored; pictures, text frames and groups holding either are only moved.
+    /// Its text wrap follows (left and right offsets and sides swap). Objects within the page's
+    /// width (crossing only the top or bottom edge, or none) and objects across both edges stay
+    /// where they are. A group is one object. Reflecting twice gives the object back, so any
+    /// number of inserts and deletes keeps every object with its page and on the right edge.
+    OuterEdge,
+}
+
+/// Whether an object shows a picture or text (or is a form field or media), in itself or in an
+/// object nested in it: such an object is moved, never mirrored.
+fn holds_picture_or_text(it: &Item) -> bool {
+    /// Objects looked at before an object counts as holding something (a hostile file's nesting).
+    const MAX_SEEN: usize = 100_000;
+    let mut stack: Vec<&Item> = vec![it];
+    let mut seen = 0usize;
+    while let Some(it) = stack.pop() {
+        seen += 1;
+        if seen > MAX_SEEN {
+            return true;
+        }
+        if matches!(it.content, crate::item::Content::Text(_) | crate::item::Content::Graphic(_)) || it.form_field.is_some() || it.media.is_some() {
+            return true;
+        }
+        stack.extend(it.children().iter().map(|c| c.as_ref()));
+    }
+    false
+}
+
+/// A text wrap seen in a mirror: its left and right offsets and sides swap.
+fn mirror_wrap(w: &mut crate::item::TextWrap) {
+    use crate::item::WrapSide;
+    w.offsets.swap(1, 3);
+    w.side = match w.side {
+        WrapSide::LeftSide => WrapSide::RightSide,
+        WrapSide::RightSide => WrapSide::LeftSide,
+        s => s,
+    };
+}
+
+/// Mirror the text wraps of `it`, its placed graphic and the objects nested in it (to a bounded
+/// depth: a hostile file's nesting).
+fn mirror_wraps(it: &mut Item, depth: usize) {
+    mirror_wrap(&mut it.wrap);
+    if let crate::item::Content::Graphic(g) = &mut it.content {
+        mirror_wrap(&mut g.wrap);
+    }
+    if depth >= MAX_PARENT_DEPTH {
+        return;
+    }
+    if let Some(children) = it.children_mut() {
+        for c in children {
+            mirror_wraps(Arc::make_mut(c), depth + 1);
+        }
+    }
+}
+
+/// Object `it`, in the coordinates of a page `width` wide, after the page went from side `was` to
+/// side `now` ([`SideChange::OuterEdge`]).
+fn follow_outer_edge(it: Arc<Item>, width: f64, was: PageSide, now: PageSide) -> Arc<Item> {
+    /// Rounding allowed at an edge (pt): art set flush with an edge has not crossed it.
+    const EPS: f64 = 0.01;
+    let b = it.bounds();
+    if !(b.x0.is_finite() && b.x1.is_finite() && width.is_finite()) {
+        return it;
+    }
+    let sides_swap = matches!((was, now), (PageSide::Right, PageSide::Left) | (PageSide::Left, PageSide::Right));
+    let past_left = b.x0 < -EPS;
+    let past_right = b.x1 > width + EPS;
+    // Across or beyond exactly one of the left and right edges.
+    if !sides_swap || past_left == past_right {
+        return it;
+    }
+    let mirror = !holds_picture_or_text(&it);
+    let m = if mirror {
+        // Mirrored about the page's vertical centre line.
+        Affine::translate((width, 0.0)) * Affine::scale_non_uniform(-1.0, 1.0)
+    } else {
+        // x0 → width - x1: as far past the other edge.
+        Affine::translate((width - b.x0 - b.x1, 0.0))
+    };
+    let mut it = Arc::unwrap_or_clone(it);
+    it.xf = m * it.xf;
+    mirror_wraps(&mut it, 0);
+    Arc::new(it)
+}
+
+/// Split spread `sp` before its page `at`: (the pages before, with their items; the pages from
+/// `at` on, as spread `back_id`, with theirs). An item belongs to the page its centre is over, or
+/// to the nearest outer page on the pasteboard, as [`Document::repaginate`] reads it, and moves by
+/// as much as its page moved when each part is laid out again.
+fn split_spread(mut sp: Spread, at: usize, back_id: SpreadId) -> (Spread, Spread) {
+    let owners: Vec<usize> = sp.items.iter().map(|it| sp.page_at_x(it.bounds().center().x).unwrap_or(0)).collect();
+    let old_x: Vec<f64> = sp.pages.iter().map(|p| p.x).collect();
+    let at = at.min(sp.pages.len());
+    let mut back = Spread { id: back_id, pages: sp.pages.split_off(at), items: vec![], parent: None, allow_shuffle: true };
+    sp.relayout();
+    back.relayout();
+    for (mut it, o) in std::mem::take(&mut sp.items).into_iter().zip(owners) {
+        let into_back = o >= at;
+        let new_x = if into_back { back.pages.get(o - at) } else { sp.pages.get(o) }.map(|p| p.x);
+        let dx = new_x.zip(old_x.get(o)).map_or(0.0, |(n, was)| n - was);
+        if dx != 0.0 {
+            let m = Arc::make_mut(&mut it);
+            m.xf = Affine::translate((dx, 0.0)) * m.xf;
+        }
+        if into_back {
+            back.items.push(it);
+        } else {
+            sp.items.push(it);
+        }
+    }
+    (sp, back)
+}
+
+/// Change a spread's pages (`edit`), lay them out again and move each object by as much as its
+/// page moved. An object belongs to the page its centre is over, or to the nearest outer page
+/// when it is on the pasteboard, as [`Document::repaginate`] reads it. An object of a page that
+/// is gone stays where it is.
+fn edit_pages(sp: &mut Spread, edit: impl FnOnce(&mut Vec<Page>)) {
+    let before: Vec<(PageId, f64)> = sp.pages.iter().map(|p| (p.id, p.x)).collect();
+    let owners: Vec<Option<(PageId, f64)>> =
+        sp.items.iter().map(|it| sp.page_at_x(it.bounds().center().x).and_then(|i| before.get(i).copied())).collect();
+    edit(&mut sp.pages);
+    sp.relayout();
+    let now: BTreeMap<PageId, f64> = sp.pages.iter().map(|p| (p.id, p.x)).collect();
+    for (it, owner) in sp.items.iter_mut().zip(owners) {
+        let Some((id, x0)) = owner else { continue };
+        let Some(x1) = now.get(&id) else { continue };
+        let dx = x1 - x0;
+        if dx != 0.0 {
+            let it = Arc::make_mut(it);
+            it.xf = Affine::translate((dx, 0.0)) * it.xf;
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

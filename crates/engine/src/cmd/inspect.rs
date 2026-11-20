@@ -10,7 +10,7 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(query "document.inspect", "Inspect Document", [], None, "{} → pages, spreads, items, stories (with overset and their tables: [{id, sourceId?, rows, columns}]), styles, swatches, selection", has_doc, inspect),
         cmd!(query "app.capabilities", "Capabilities", [], None,
-            "{} → {capabilities: [name]}: the features this build has that a client may probe before relying on them (story.layout.cells: table cells per printed part; table.sourceId: an imported table's IDML Self)", always, |_, _| Ok(json!({"capabilities": crate::CAPABILITIES}))),
+            "{} → {capabilities: [name]}: the features this build has that a client may probe before relying on them (story.layout.cells: table cells per printed part; table.sourceId: an imported table's IDML Self; layout.pages.sideChange: page inserts, deletes and moves take sideChange: outerEdge)", always, |_, _| Ok(json!({"capabilities": crate::CAPABILITIES}))),
         cmd!(query "app.links", "Community & Project Links", [], None,
             "{} → {discord, website, appPage, github, issues} (ArtCraft Discord, website, DesignCraft page and repository)", always, |_, _| Ok(crate::links::all())),
         cmd!(query "document.list", "List Documents", [], None, "{}", always, |s, _| {

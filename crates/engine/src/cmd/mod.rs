@@ -51,6 +51,8 @@ mod qr;
 mod rulers;
 mod scripts;
 mod select;
+#[cfg(test)]
+mod side_change_tests;
 pub mod spelling;
 mod states;
 pub mod story_layout;
