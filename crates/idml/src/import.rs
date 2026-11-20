@@ -269,6 +269,8 @@ struct Importer<'r> {
     hidden_colors: HashMap<String, Color>,
     /// Unnamed swatches (gradients) added on first use.
     hidden_swatches: HashMap<String, Swatch>,
+    /// Pasted smooth shades read as gradients: their axis in the space of the items they fill.
+    shade_axes: HashMap<String, [f64; 4]>,
     color_groups: Vec<designcraft_doc::ColorGroup>,
     conditions: Vec<designcraft_doc::Condition>,
     condition_names: HashMap<String, String>,
@@ -509,6 +511,7 @@ impl<'r> Importer<'r> {
             swatch_names,
             hidden_colors: HashMap::new(),
             hidden_swatches: HashMap::new(),
+            shade_axes: HashMap::new(),
             color_groups: Vec::new(),
             conditions: Vec::new(),
             condition_names: HashMap::new(),
@@ -989,6 +992,22 @@ impl<'r> Importer<'r> {
                 order.push((id.to_string(), sw));
             }
         }
+        // Pasted smooth shades: an axial one is an unnamed linear gradient along its axis.
+        for e in top.iter().filter(|e| e.local() == "PastedSmoothShade" && e.get("ContentsType") == Some("AxialShade")) {
+            let Some(id) = e.get("Self") else { continue };
+            let m: Vec<f64> = e.get("ContentsMatrix").unwrap_or("1 0 0 1 0 0").split_whitespace().filter_map(|v| v.parse().ok()).collect();
+            let Ok(m) = <[f64; 6]>::try_from(m) else { continue };
+            let contents = e.prop_el("Contents").map(|c| base64_decode(&c.text_content())).unwrap_or_default();
+            match crate::shade::axial(&contents, m) {
+                Ok(shade) => {
+                    let value = SwatchValue::Gradient { gradient: shade.gradient };
+                    self.hidden_swatches
+                        .insert(id.to_string(), Swatch { name: "Gradient".into(), value, locked: false, named: false, hidden: false });
+                    self.shade_axes.insert(id.to_string(), shade.axis);
+                }
+                Err(why) => log::debug!("IDML: pasted smooth shade {id} not read: {why}"),
+            }
+        }
         // Panel order from the root colour group.
         let group_order: Vec<String> = top
             .iter()
@@ -1047,6 +1066,17 @@ impl<'r> Importer<'r> {
             o.column_rule_color = self.swatch_ref(&r);
         }
         o
+    }
+
+    /// The axis of the pasted smooth shade `r`, if it is one; one that couldn't be read leaves the
+    /// item's `what` (fill or stroke) unpainted, which is reported.
+    fn shade_axis(&mut self, r: Option<&str>, item: &str, what: &str) -> Option<[f64; 4]> {
+        let r = r.filter(|r| r.starts_with("PastedSmoothShade/"))?;
+        let axis = self.shade_axes.get(r).copied();
+        if axis.is_none() {
+            self.warnings.push(format!("item {item}: its {what} is a pasted smooth shade that could not be read, so it is left unpainted"));
+        }
+        axis
     }
 
     /// A swatch reference (Self id) → our swatch name; unnamed colours become value-named swatches.
@@ -2848,8 +2878,9 @@ impl<'r> Importer<'r> {
             .unwrap_or_else(|| designcraft_doc::NO_OBJECT_STYLE.into());
         // Fill and stroke.
         if tag != "Group" {
-            if let Some(f) = self.attr_or_style(e, "FillColor") {
-                it.fill.swatch = self.swatch_ref(&f);
+            let fill_ref = self.attr_or_style(e, "FillColor");
+            if let Some(f) = &fill_ref {
+                it.fill.swatch = self.swatch_ref(f);
             }
             if let Some(t) = self.attr_or_style(e, "FillTint").and_then(|v| v.parse().ok()) {
                 it.fill.tint = tint(Some(t)).unwrap_or(1.0);
@@ -2866,6 +2897,9 @@ impl<'r> Importer<'r> {
             {
                 let a = e.num("GradientFillAngle").unwrap_or(0.0).to_radians();
                 it.fill.gradient_vector = Some([x, y, x + len * a.cos(), y - len * a.sin()]);
+            }
+            if it.fill.gradient_vector.is_none() {
+                it.fill.gradient_vector = self.shade_axis(fill_ref.as_deref(), &it.source_id, "fill");
             }
             it.stroke = self.stroke_from(e, Some(e));
             if it.stroke.weight <= 0.0 {
@@ -2884,6 +2918,10 @@ impl<'r> Importer<'r> {
             {
                 let a = e.num("GradientStrokeAngle").unwrap_or(0.0).to_radians();
                 it.stroke.gradient_vector = Some([x, y, x + len * a.cos(), y - len * a.sin()]);
+            }
+            if it.stroke.gradient_vector.is_none() {
+                let stroke_ref = self.attr_or_style(e, "StrokeColor");
+                it.stroke.gradient_vector = self.shade_axis(stroke_ref.as_deref(), &it.source_id, "stroke");
             }
         }
         // Corners: each corner's shape and radius come from the item, then its object style chain;

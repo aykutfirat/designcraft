@@ -51,6 +51,7 @@ mod export;
 mod import;
 mod names;
 mod ruby;
+mod shade;
 mod xml;
 
 #[cfg(test)]

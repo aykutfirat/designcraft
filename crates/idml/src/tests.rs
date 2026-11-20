@@ -14,6 +14,7 @@ mod index_sort;
 mod liquid_guides;
 mod object_styles;
 mod rtl_binding;
+mod smooth_shade;
 mod source_ids;
 mod spread_rotation;
 mod variables;
