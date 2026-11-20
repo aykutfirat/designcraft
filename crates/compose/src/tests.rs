@@ -1535,6 +1535,51 @@ fn table_rows_fit_their_content() {
     assert!(tf.strokes.len() >= 4 * 3 + 4);
 }
 
+/// Tables stacked in one story, each in a paragraph with Space Before 4.5 and a table Space Before
+/// of 9: the paragraph's Space Before goes before the table's own, so the gap between them is the
+/// first table's Space After (2) + 4.5 + 9 (the paragraph's was dropped: each table after the
+/// first sat 4.5 pt higher than InDesign sets it). At a frame's top neither is added.
+#[test]
+fn a_table_paragraph_keeps_its_space_before() {
+    let mk = |id: u64| {
+        let mut t = filled(2, 2, 0, 200.0);
+        t.id = id;
+        t.options.space_before = 9.0;
+        t.options.space_after = 2.0;
+        t
+    };
+    let (mut d, sid, _) = doc_with("", Rect::new(0.0, 0.0, 400.0, 1000.0), ParaAttrs::default());
+    let st = d.story_mut(sid).unwrap();
+    st.insert_table(0, mk(77));
+    let end = st.len();
+    st.insert_table(end, mk(78));
+    let end = st.len();
+    st.format_paras(0..end, |p| p.para.space_before = Some(4.5));
+    d.check().unwrap();
+    let cs = compose_story(&d, sid, &ComposeOptions::default());
+    let tables = &cs.frames[0].tables;
+    assert_eq!(tables.len(), 2);
+    assert!(tables[0].rect.y0.abs() < 1e-9, "the first table starts at the frame's top: {}", tables[0].rect.y0);
+    let gap = tables[1].rect.y0 - tables[0].rect.y1;
+    assert!((gap - (2.0 + 4.5 + 9.0)).abs() < 1e-6, "gap {gap}");
+    // Below a line of text the spaces are measured from that line's baseline (the table sits in its
+    // paragraph's line), not from below its descent.
+    let mut t = mk(77);
+    t.options.space_before = 6.0;
+    let (mut d, sid, _) = table_doc(Rect::new(0.0, 0.0, 400.0, 1000.0), t);
+    let st = d.story_mut(sid).unwrap();
+    let end = st.len();
+    st.format_paras(0..end, |p| {
+        p.para.space_before = Some(3.0);
+        p.para.space_after = Some(2.0);
+    });
+    d.check().unwrap();
+    let cs = compose_story(&d, sid, &ComposeOptions::default());
+    let base = cs.frames[0].lines[0].baseline;
+    let top = cs.frames[0].tables[0].rect.y0;
+    assert!((top - (base + 2.0 + 3.0 + 6.0)).abs() < 1e-6, "baseline {base}, table top {top}");
+}
+
 /// A table keeps its column widths, as in InDesign: wider than its text column, it overhangs the
 /// column instead of being squeezed into it (squeezed rows grow taller, and a table in a frame
 /// sized for it lost its last rows).

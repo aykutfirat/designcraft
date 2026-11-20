@@ -299,8 +299,12 @@ pub(crate) fn place_table(
     let sum = |m: &Measured, a: usize, b: usize| m.heights.get(a..b).map_or(0.0, |h| h.iter().sum::<f64>());
     let mut footer_h = sum(&m, body_end, nr);
     let o = &table.options;
+    // Below other content the table's paragraph takes its Space Before, then the table its own; at
+    // a column's top neither (as text drops Space Before there). As in InDesign the table sits in
+    // its paragraph's line like a tall inline: its top is measured from the baseline above, not
+    // from that line's descent.
     let mut y = match cur.last_baseline {
-        Some(b) => b + cur.last_descent + cur.pending + o.space_before,
+        Some(b) => b + cur.pending + pp.space_before + o.space_before,
         None => col.y0,
     };
     let mut frag_rows: Vec<(usize, f64, bool)> = Vec::new(); // (row, y, repeated)
@@ -1553,7 +1557,7 @@ mod border_tests {
         let mut doc = Document::new(&NewDocument::default());
         let layer = doc.default_layer();
         let (narrow, sid) =
-            doc.add_text_frame(SpreadRef::Doc(0), Rect::new(0.0, 0.0, 100.0, 40.0), layer, "Intro text", ParaFormat::default()).unwrap();
+            doc.add_text_frame(SpreadRef::Doc(0), Rect::new(0.0, 0.0, 100.0, 20.0), layer, "Intro text", ParaFormat::default()).unwrap();
         let (wide, _) = doc.add_text_frame(SpreadRef::Doc(0), Rect::new(0.0, 100.0, 400.0, 400.0), layer, "", ParaFormat::default()).unwrap();
         doc.thread(narrow, wide).unwrap();
         let story = doc.story_mut(sid).unwrap();
