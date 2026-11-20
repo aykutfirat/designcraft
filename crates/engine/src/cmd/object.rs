@@ -12,7 +12,9 @@ use designcraft_doc::{
 use designcraft_geom::{Affine, Point, Rect, Vec2, shapes};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, bad, bool_or, cmd, f64_or, has_doc, has_selection, ok, point_param, rect_param, spread_param, str_param, targets};
+use super::{
+    CommandSpec, bad, bool_or, cmd, f64_or, has_doc, has_selection, ok, opt_spread_param, point_param, rect_param, spread_param, str_param, targets,
+};
 use crate::{Result, Session};
 
 /// `name` must be a swatch of the document: an unknown name would paint nothing. The error names
@@ -43,7 +45,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move",
             ["Object", "Transform"],
             None,
-            "{dx, dy, copy?: bool, ids?, toSpread?, content?: bool (move the placed graphic or pasted-in items inside each frame; the frame stays. Default: whether the selection is content, when neither ids nor copy is given)} → {moved, ids: the objects moved (with copy, the copies)}",
+            "{dx, dy, copy?: bool, ids?, toSpread?: a body spread index or {kind: doc|parent, index}, content?: bool (move the placed graphic or pasted-in items inside each frame; the frame stays. Default: whether the selection is content, when neither ids nor copy is given)} → {moved, ids: the objects moved (with copy, the copies)}",
             has_selection,
             transform_move
         ),
@@ -1113,7 +1115,12 @@ fn transform_move(s: &mut Session, p: &Value) -> Result<Value> {
     if content {
         return move_content(s, &ids, Vec2::new(dx, dy));
     }
-    let to: Option<SpreadRef> = p.get("toSpread").and_then(|v| serde_json::from_value(v.clone()).ok());
+    let to = opt_spread_param(p, "toSpread", "transform.move")?;
+    if let Some(r) = to
+        && s.doc()?.doc.spread(r).is_none()
+    {
+        return Err(bad("transform.move", "`toSpread` names no spread of the document"));
+    }
     s.edit(|d, sel| {
         let ids = if copy {
             let src = d.clone();
@@ -5465,5 +5472,62 @@ mod fill_tint_tests {
         let stroke_of = |s: &Session, id: u64| s.doc().unwrap().doc.item(ItemId(id)).unwrap().stroke.clone();
         assert_eq!((stroke_of(&s, a).swatch.as_str(), stroke_of(&s, a).tint, stroke_of(&s, a).weight), ("C=100 M=0 Y=0 K=0", 0.5, 2.0));
         assert!(stroke_of(&s, b).is_none());
+    }
+}
+
+#[cfg(test)]
+mod move_to_spread_tests {
+    use super::*;
+
+    fn two_spreads() -> (Session, ItemId) {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"pages": 2, "facingPages": false})).unwrap();
+        let id = s.execute("frame.create", &json!({"rect": [10, 10, 110, 110]})).unwrap()["id"].as_u64().unwrap();
+        (s, ItemId(id))
+    }
+
+    fn spread_of(s: &Session, id: ItemId) -> SpreadRef {
+        s.doc().unwrap().doc.find(id).unwrap().spread
+    }
+
+    /// `toSpread` takes the forms `spread` takes. A bare index used to be read as no target spread:
+    /// the frame stayed on its own spread and the call reported it moved.
+    #[test]
+    fn to_spread_as_an_index_moves_the_object_to_that_spread() {
+        let (mut s, id) = two_spreads();
+        s.execute("transform.move", &json!({"ids": [id.0], "dx": 0, "dy": 0, "toSpread": 1})).unwrap();
+        assert_eq!(spread_of(&s, id), SpreadRef::Doc(1));
+        s.execute("transform.move", &json!({"ids": [id.0], "dx": 0, "dy": 0, "toSpread": {"kind": "doc", "index": 0}})).unwrap();
+        assert_eq!(spread_of(&s, id), SpreadRef::Doc(0));
+    }
+
+    /// Any other value, or a spread the document doesn't have, is refused and changes nothing.
+    #[test]
+    fn a_to_spread_that_names_no_spread_is_refused() {
+        let (mut s, id) = two_spreads();
+        let before = serde_json::to_value(&*s.doc().unwrap().doc).unwrap();
+        let undo = s.doc().unwrap().history.undo.len();
+        for bad_to in [
+            json!(-1),
+            json!(1.5),
+            json!("1"),
+            json!([1]),
+            json!({"index": 1}),
+            json!({"kind": "page", "index": 1}),
+            json!(9),
+            json!({"kind": "parent", "index": 7}),
+        ] {
+            for copy in [false, true] {
+                let err = s
+                    .execute("transform.move", &json!({"ids": [id.0], "dx": 5, "dy": 5, "copy": copy, "toSpread": bad_to}))
+                    .expect_err(&format!("toSpread {bad_to} copy {copy}"));
+                assert!(matches!(err, crate::EngineError::BadParams { ref cmd, .. } if cmd == "transform.move"), "{bad_to}: {err}");
+            }
+        }
+        assert_eq!(serde_json::to_value(&*s.doc().unwrap().doc).unwrap(), before);
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+        // Absent or null: the object moves on its own spread.
+        s.execute("transform.move", &json!({"ids": [id.0], "dx": 5, "dy": 0, "toSpread": null})).unwrap();
+        assert_eq!(spread_of(&s, id), SpreadRef::Doc(0));
     }
 }

@@ -290,19 +290,26 @@ pub(crate) fn rect_param(p: &Value, key: &str) -> Option<Rect> {
 /// or absent or null (= spread 0; commands that forward an optional `spread` pass null). Anything else is an error: read as spread 0, a script aiming at a parent
 /// spread got its items on the first page without a word.
 pub(crate) fn spread_param(p: &Value, command: &str) -> Result<SpreadRef> {
+    Ok(opt_spread_param(p, "spread", command)?.unwrap_or(SpreadRef::Doc(0)))
+}
+
+/// A spread reference under `key`, in the forms [`spread_param`] reads: `None` when absent or null.
+/// Any other value is an error, never read as absent: `transform.move` read a bare `toSpread: 1` as
+/// "no target spread" and moved the object on its own spread without a word.
+pub(crate) fn opt_spread_param(p: &Value, key: &str, command: &str) -> Result<Option<SpreadRef>> {
     let index = |v: &Value, key: &str| {
         v.as_u64().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| bad(command, format!("`{key}` must be a non-negative integer")))
     };
-    let Some(value) = p.get("spread").filter(|v| !v.is_null()) else { return Ok(SpreadRef::Doc(0)) };
+    let Some(value) = p.get(key).filter(|v| !v.is_null()) else { return Ok(None) };
     if value.is_number() {
-        return Ok(SpreadRef::Doc(index(value, "spread")?));
+        return Ok(Some(SpreadRef::Doc(index(value, key)?)));
     }
-    let object = value.as_object().ok_or_else(|| bad(command, "`spread` must be a non-negative integer or {kind: doc|parent, index}"))?;
-    let i = index(object.get("index").ok_or_else(|| bad(command, "missing `spread.index`"))?, "spread.index")?;
+    let object = value.as_object().ok_or_else(|| bad(command, format!("`{key}` must be a non-negative integer or {{kind: doc|parent, index}}")))?;
+    let i = index(object.get("index").ok_or_else(|| bad(command, format!("missing `{key}.index`")))?, &format!("{key}.index"))?;
     match object.get("kind").and_then(Value::as_str) {
-        Some("doc") => Ok(SpreadRef::Doc(i)),
-        Some("parent") => Ok(SpreadRef::Parent(i)),
-        _ => Err(bad(command, "`spread.kind` must be `doc` or `parent`")),
+        Some("doc") => Ok(Some(SpreadRef::Doc(i))),
+        Some("parent") => Ok(Some(SpreadRef::Parent(i))),
+        _ => Err(bad(command, format!("`{key}.kind` must be `doc` or `parent`"))),
     }
 }
 
