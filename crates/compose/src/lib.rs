@@ -636,8 +636,35 @@ fn contour_path(it: &Item, wrap: &designcraft_doc::TextWrap) -> ContourOutline {
     {
         return (designcraft_geom::kurbo::Shape::to_path(&r, 0.1), Some(frame), true);
     }
-    let boxed = it.graphic().is_none() || kind == designcraft_doc::ContourType::GraphicFrame;
+    let boxed = (it.graphic().is_none() || kind == designcraft_doc::ContourType::GraphicFrame) && is_box(&frame);
     (frame, None, boxed)
+}
+
+/// Whether `path` is one closed outline of straight sides along its own bounding box: a rectangle
+/// square to the item's inner space.
+fn is_box(path: &designcraft_geom::BezPath) -> bool {
+    use designcraft_geom::kurbo::PathEl;
+    let mut pts: Vec<Point> = Vec::new();
+    let mut moves = 0;
+    for el in path.elements() {
+        match *el {
+            PathEl::MoveTo(p) => {
+                moves += 1;
+                pts.push(p);
+            }
+            PathEl::LineTo(p) => pts.push(p),
+            PathEl::ClosePath => {}
+            PathEl::QuadTo(..) | PathEl::CurveTo(..) => return false,
+        }
+    }
+    let near = |a: Point, b: Point| (a - b).hypot() < 1e-6;
+    pts.dedup_by(|a, b| near(*a, *b));
+    if pts.len() > 1 && pts.first().zip(pts.last()).is_some_and(|(a, b)| near(*a, *b)) {
+        pts.pop();
+    }
+    let Some(b) = rings_bounds(std::slice::from_ref(&pts)) else { return false };
+    let corners = [Point::new(b.x0, b.y0), Point::new(b.x1, b.y0), Point::new(b.x1, b.y1), Point::new(b.x0, b.y1)];
+    moves == 1 && pts.len() == 4 && corners.iter().all(|c| pts.iter().any(|p| near(*p, *c)))
 }
 
 /// One frame of the thread, ready for composition.

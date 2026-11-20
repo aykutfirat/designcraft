@@ -756,6 +756,25 @@ fn an_empty_frame_wrapped_by_its_shape_keeps_each_side_offset() {
     assert!(below.x0 < 1e-6 && below.baseline - below.ascent < 60.0, "line at {} starts at {}", below.baseline, below.x0);
 }
 
+/// An empty frame wrapped by its shape keeps each side's offset only when its shape is a box: a
+/// triangle keeps its Top offset all round, as before.
+#[test]
+fn an_empty_frame_that_is_not_a_box_keeps_its_top_offset_all_round() {
+    let (mut d, sid, _) = doc_with(&[LOREM; 2].join(" "), Rect::new(0.0, 0.0, 300.0, 800.0), ParaAttrs::default());
+    let lid = d.default_layer();
+    let pts = [(0.0, 0.0), (60.0, 0.0), (0.0, 60.0)].map(|(x, y)| Point::new(x, y));
+    let path = designcraft_geom::path::PathData::single(designcraft_geom::path::SubPath::polyline(&pts, true));
+    let mut it = designcraft_doc::Item::new(ItemId(d.alloc()), lid, designcraft_doc::Shape::Polygon, path);
+    it.wrap.mode = WrapMode::Contour;
+    it.wrap.offsets = [5.0, 0.0, 0.0, 20.0];
+    d.insert_item(SpreadRef::Doc(0), it, None).unwrap();
+    assert_eq!(frame_specs(&d, sid)[0].exclusions[0].rect, Rect::new(-5.0, -5.0, 65.0, 65.0));
+    // The same frame as a box keeps each side's offset.
+    let (mut d, sid, _) = doc_with(&[LOREM; 2].join(" "), Rect::new(0.0, 0.0, 300.0, 800.0), ParaAttrs::default());
+    add_wrap_objects(&mut d, &[(Rect::new(0.0, 0.0, 60.0, 60.0), [5.0, 0.0, 0.0, 20.0], WrapMode::Contour)]);
+    assert_eq!(frame_specs(&d, sid)[0].exclusions[0].rect, Rect::new(0.0, -5.0, 80.0, 60.0));
+}
+
 /// A clipping path (Detect Edges with a large inset) that overhangs its frame: a Same As
 /// Clipping wrap follows it only within the frame.
 #[test]
