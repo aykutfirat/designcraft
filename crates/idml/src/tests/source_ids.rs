@@ -65,3 +65,41 @@ fn a_copy_or_a_clash_gets_a_fresh_id_and_every_self_stays_unique() {
     assert_eq!(spread_xml.matches(r#"Self="t1""#).count(), 1, "the copy is written under another id");
     assert!(import_idml_with(&bytes, &|_| None).is_ok());
 }
+
+/// A table keeps its `Self` through export too, its rows, columns and cells named from it, so a build
+/// that opens and saves the file several times still finds the template's table; a table whose id
+/// would equal another object's is written under a fresh one.
+#[test]
+fn a_table_keeps_its_self_through_export_and_a_clash_gives_way() {
+    let story = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:Story xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="16.0">
+<Story Self="s1"><ParagraphStyleRange><CharacterStyleRange>
+<Table Self="tbPlans" HeaderRowCount="0" FooterRowCount="0"><Row Self="tbPlansRow0" Name="0"/><Column Self="tbPlansColumn0" Name="0"/><Cell Self="tbPlansi0" Name="0:0"/></Table>
+<Table Self="tbClash" HeaderRowCount="0" FooterRowCount="0"><Row Name="0"/><Column Name="0"/><Cell Name="0:0"/></Table>
+</CharacterStyleRange></ParagraphStyleRange></Story>
+</idPkg:Story>"#;
+    let mut d = import_idml_with(&fixture_with_story(story), &|_| None).unwrap();
+    let layer_uid = crate::export::uid(d.layers[0].id.0);
+    let sid = *d.stories.keys().find(|k| d.stories[k].tables.len() == 2).unwrap();
+    let st = d.story_mut(sid).unwrap();
+    for t in st.tables.values_mut() {
+        if t.source_id == "tbClash" {
+            std::sync::Arc::make_mut(t).source_id = layer_uid.clone();
+        }
+    }
+    let bytes = export_idml(&d);
+    let story_xml = zip_text(&bytes, "Stories/");
+    assert!(story_xml.contains(r#"<Table Self="tbPlans""#) && story_xml.contains(r#"Self="tbPlansRow0""#), "{story_xml}");
+    let mut all = Vec::new();
+    for prefix in ["Spreads/", "MasterSpreads/", "Stories/", "designmap.xml", "Resources/"] {
+        all.extend(selfs(&zip_text(&bytes, prefix)));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let dup: Vec<_> = all.iter().filter(|s| !seen.insert(s.as_str())).collect();
+    assert!(dup.is_empty(), "duplicate Self ids {dup:?}");
+    let back = import_idml_with(&bytes, &|_| None).unwrap();
+    let mut ids: Vec<String> = back.stories.values().flat_map(|s| s.tables.values().map(|t| t.source_id.clone())).collect();
+    ids.sort();
+    assert_eq!(ids.len(), 2);
+    assert!(ids.contains(&"tbPlans".to_string()) && !ids.contains(&layer_uid), "{ids:?}");
+}
