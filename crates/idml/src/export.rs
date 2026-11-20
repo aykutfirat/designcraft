@@ -145,18 +145,32 @@ struct Ex<'a> {
     /// Index topic path → first serialized sort key; See / See also cross-references.
     index_topics: BTreeMap<Vec<String>, String>,
     index_xrefs: Vec<(Vec<String>, &'static str, String)>,
-    /// Items and stories written under the `Self` id of the IDML they came from (see [`kept_source_ids`]).
+    /// Items, stories and tables written under the `Self` id of the IDML they came from (see [`kept_source_ids`]).
     item_self: HashMap<u64, String>,
     story_self: HashMap<u64, String>,
+    table_self: HashMap<u64, String>,
     /// Every `Self` kept that way, so a fresh id never repeats one.
     kept: HashSet<String>,
 }
 
-/// Which items and stories keep the `Self` id they were imported with: each id is kept once (a copy of an
-/// item keeps its original's id only in the original) and never when it would equal an id this export
-/// writes for another object, so a document re-exported keeps its frames' and stories' identity and stays
-/// valid. Returns (items, stories).
-fn kept_source_ids(d: &Document) -> (HashMap<u64, String>, HashMap<u64, String>) {
+/// Item, story and table ids → the `Self` each is written under, when it keeps the one it was imported with.
+struct KeptIds {
+    items: HashMap<u64, String>,
+    stories: HashMap<u64, String>,
+    tables: HashMap<u64, String>,
+}
+
+impl KeptIds {
+    fn len(&self) -> usize {
+        self.items.len() + self.stories.len() + self.tables.len()
+    }
+}
+
+/// Which items, stories and tables keep the `Self` id they were imported with: each id is kept once (a copy
+/// of an item keeps its original's id only in the original) and never when it would equal an id this export
+/// writes for another object, so a document re-exported keeps its frames', stories' and tables' identity and
+/// stays valid. A table's rows, columns and cells are written under ids made from its own.
+fn kept_source_ids(d: &Document) -> KeptIds {
     fn walk<'b>(items: &'b [std::sync::Arc<designcraft_doc::Item>], out: &mut Vec<&'b designcraft_doc::Item>, depth: usize) {
         if depth > 64 {
             return;
@@ -172,15 +186,13 @@ fn kept_source_ids(d: &Document) -> (HashMap<u64, String>, HashMap<u64, String>)
     for sp in d.parents.iter().chain(d.spreads.iter()) {
         walk(&sp.items, &mut all, 0);
     }
-    // Ids written with `uid` whatever happens: layers, spreads, pages, tables.
+    // Ids written with `uid` whatever happens: layers, spreads, pages.
     let mut fixed: HashSet<String> = d.layers.iter().map(|l| uid(l.id.0)).collect();
     for sp in d.parents.iter().chain(d.spreads.iter()) {
         fixed.insert(uid(sp.id.0));
         fixed.extend(sp.pages.iter().map(|p| uid(p.id.0)));
     }
-    for st in d.stories.values() {
-        fixed.extend(st.tables.values().map(|t| uid(t.id)));
-    }
+    let all_tables: Vec<&designcraft_doc::Table> = d.stories.values().flat_map(|st| st.tables.values().map(|t| t.as_ref())).collect();
     let mut seen = HashSet::new();
     let mut items: HashMap<u64, String> = HashMap::new();
     for it in &all {
@@ -194,20 +206,29 @@ fn kept_source_ids(d: &Document) -> (HashMap<u64, String>, HashMap<u64, String>)
             stories.insert(st.id.0, st.source_id.clone());
         }
     }
-    // An item or story not kept is written as `uid(id)`; a kept id equal to one of those gives way, which
-    // may free another, so repeat until nothing changes (each round removes one at least).
-    for _ in 0..=(items.len() + stories.len()) {
+    let mut tables: HashMap<u64, String> = HashMap::new();
+    for t in &all_tables {
+        if !t.source_id.is_empty() && seen.insert(t.source_id.clone()) {
+            tables.insert(t.id, t.source_id.clone());
+        }
+    }
+    let mut kept = KeptIds { items, stories, tables };
+    // An object not kept is written as `uid(id)`; a kept id equal to one of those gives way, which may free
+    // another, so repeat until nothing changes (each round removes one at least).
+    for _ in 0..=kept.len() {
         let mut written = fixed.clone();
-        written.extend(all.iter().filter(|it| !items.contains_key(&it.id.0)).map(|it| uid(it.id.0)));
-        written.extend(d.stories.keys().filter(|k| !stories.contains_key(&k.0)).map(|k| uid(k.0)));
-        let before = items.len() + stories.len();
-        items.retain(|_, v| !written.contains(v));
-        stories.retain(|_, v| !written.contains(v));
-        if items.len() + stories.len() == before {
+        written.extend(all.iter().filter(|it| !kept.items.contains_key(&it.id.0)).map(|it| uid(it.id.0)));
+        written.extend(d.stories.keys().filter(|k| !kept.stories.contains_key(&k.0)).map(|k| uid(k.0)));
+        written.extend(all_tables.iter().filter(|t| !kept.tables.contains_key(&t.id)).map(|t| uid(t.id)));
+        let before = kept.len();
+        kept.items.retain(|_, v| !written.contains(v));
+        kept.stories.retain(|_, v| !written.contains(v));
+        kept.tables.retain(|_, v| !written.contains(v));
+        if kept.len() == before {
             break;
         }
     }
-    (items, stories)
+    kept
 }
 
 impl<'a> Ex<'a> {
@@ -219,6 +240,11 @@ impl<'a> Ex<'a> {
     /// The `Self` a story is written under.
     fn story_ref(&self, id: u64) -> String {
         self.story_self.get(&id).cloned().unwrap_or_else(|| uid(id))
+    }
+
+    /// The `Self` a table is written under.
+    fn table_ref(&self, id: u64) -> String {
+        self.table_self.get(&id).cloned().unwrap_or_else(|| uid(id))
     }
 
     fn new(d: &'a Document, opts: &'a ExportOptions) -> Self {
@@ -234,12 +260,14 @@ impl<'a> Ex<'a> {
             index_xrefs: Vec::new(),
             item_self: HashMap::new(),
             story_self: HashMap::new(),
+            table_self: HashMap::new(),
             kept: HashSet::new(),
         };
-        let (items, stories) = kept_source_ids(d);
-        ex.kept = items.values().chain(stories.values()).cloned().collect();
-        ex.item_self = items;
-        ex.story_self = stories;
+        let kept = kept_source_ids(d);
+        ex.kept = kept.items.values().chain(kept.stories.values()).chain(kept.tables.values()).cloned().collect();
+        ex.item_self = kept.items;
+        ex.story_self = kept.stories;
+        ex.table_self = kept.tables;
         ex.assign_swatch_ids();
         for s in d.stories.values() {
             for (i, f) in s.frames.iter().enumerate() {
@@ -2758,7 +2786,7 @@ impl<'a> Ex<'a> {
 
     /// `<Table>` with rows, columns and cells (cell names are `column:row`).
     fn table_el(&mut self, t: &designcraft_doc::Table) -> El {
-        let id = uid(t.id);
+        let id = self.table_ref(t.id);
         let (h, f) = (t.header_rows(), t.footer_rows());
         let mut el = El::new("Table")
             .attr("Self", &id)
