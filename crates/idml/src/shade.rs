@@ -69,31 +69,41 @@ impl Sampled {
         r.take(4)?;
         let decode = r.pair()?;
         r.take(2)?;
-        let (size, bps, len) = (r.u32()? as usize, r.u32()?, r.u32()? as usize);
-        if size == 0 || !matches!(bps, 8 | 16) || len != size * bps as usize / 8 {
+        let (size, bps, len) = (r.u32()?, r.u32()?, r.u32()?);
+        // In 64 bits: on a 32-bit target a size times its bits could wrap.
+        if size == 0 || !matches!(bps, 8 | 16) || u64::from(len) != u64::from(size) * u64::from(bps) / 8 {
             return Err(format!("{size} samples of {bps} bits in {len} bytes"));
         }
-        let data = r.take(len)?;
-        let samples = if bps == 8 {
+        let data = r.take(usize::try_from(len).map_err(|_| format!("{len} bytes of samples"))?)?;
+        let samples: Vec<f64> = if bps == 8 {
             data.iter().map(|v| f64::from(*v)).collect()
         } else {
             data.as_chunks::<2>().0.iter().map(|c| f64::from(u16::from_be_bytes(*c))).collect()
         };
+        if samples.is_empty() {
+            return Err("a function with no samples".into());
+        }
         Ok(Sampled { domain, encode, decode, max: f64::from((1u32 << bps) - 1), samples })
     }
 
-    /// The function's value at `t`, interpolating between samples, as PDF does.
+    /// The function's value at `t`, interpolating between samples, as PDF does (not a number
+    /// when its numbers overflow).
     fn eval(&self, t: f64) -> f64 {
+        let Some(last) = self.samples.len().checked_sub(1) else { return f64::NAN };
         let (d0, d1) = (self.domain.0.min(self.domain.1), self.domain.0.max(self.domain.1));
         let t = t.clamp(d0, d1);
         let span = self.domain.1 - self.domain.0;
         let e = if span.abs() > 1e-12 { self.encode.0 + (t - self.domain.0) / span * (self.encode.1 - self.encode.0) } else { self.encode.0 };
-        let last = (self.samples.len() - 1) as f64;
-        let e = e.clamp(0.0, last);
-        let i = (e.floor() as usize).min(self.samples.len() - 1);
-        let j = (i + 1).min(self.samples.len() - 1);
-        let s = self.samples[i] + (self.samples[j] - self.samples[i]) * (e - i as f64);
-        (self.decode.0 + s / self.max * (self.decode.1 - self.decode.0)).clamp(0.0, 1.0)
+        if !e.is_finite() {
+            return f64::NAN;
+        }
+        let e = e.clamp(0.0, last as f64);
+        let i = (e.floor() as usize).min(last);
+        let j = (i + 1).min(last);
+        let (Some(a), Some(b)) = (self.samples.get(i), self.samples.get(j)) else { return f64::NAN };
+        let s = a + (b - a) * (e - i as f64);
+        let v = self.decode.0 + s / self.max * (self.decode.1 - self.decode.0);
+        if v.is_finite() { v.clamp(0.0, 1.0) } else { f64::NAN }
     }
 }
 
@@ -105,6 +115,9 @@ fn apply(m: &[f64; 6], x: f64, y: f64) -> (f64, f64) {
 const FLAT: f64 = 1.0 / 255.0;
 /// The share of the axis over which an unextended end fades out.
 const EDGE: f64 = 1e-4;
+/// The most points along the axis the shading is sampled at: finer than any print shows, and it
+/// bounds the work of merging straight runs.
+const MAX_STEPS: usize = 1024;
 
 /// Decodes an axial shade's `contents`; `contents_matrix` maps the art's space to the item's.
 pub(crate) fn axial(contents: &[u8], contents_matrix: [f64; 6]) -> Result<AxialShade, String> {
@@ -127,8 +140,8 @@ pub(crate) fn axial(contents: &[u8], contents_matrix: [f64; 6]) -> Result<AxialS
         return Err(format!("shading type {ty}, not axial"));
     }
     let extend = (r.u16()? != 0, r.u16()? != 0);
-    if (t1 - t0).abs() < 1e-12 {
-        return Err("an empty domain".into());
+    if (t1 - t0).abs() < 1e-12 || !(t1 - t0).is_finite() {
+        return Err(format!("a domain from {t0} to {t1}"));
     }
     let to_item = |(x, y): (f64, f64)| {
         let (x, y) = apply(&sm, x, y);
@@ -140,7 +153,7 @@ pub(crate) fn axial(contents: &[u8], contents_matrix: [f64; 6]) -> Result<AxialS
     }
 
     // Sample the shading as finely as its finest function, then keep only the bends.
-    let steps = fns.iter().map(|f| f.samples.len()).max().unwrap_or(2).max(2);
+    let steps = fns.iter().map(|f| f.samples.len()).max().unwrap_or(2).clamp(2, MAX_STEPS);
     let at: Vec<(f64, [f64; 4])> = (0..steps)
         .map(|i| {
             let s = i as f64 / (steps - 1) as f64;
@@ -148,6 +161,9 @@ pub(crate) fn axial(contents: &[u8], contents_matrix: [f64; 6]) -> Result<AxialS
             (s, [fns[0].eval(t), fns[1].eval(t), fns[2].eval(t), fns[3].eval(t)])
         })
         .collect();
+    if at.iter().any(|(_, c)| c.iter().any(|v| !v.is_finite())) {
+        return Err("colours that are not numbers".into());
+    }
     let mut kept = vec![0usize];
     let mut a = 0;
     for j in 2..at.len() {

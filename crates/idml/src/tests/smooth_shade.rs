@@ -155,13 +155,78 @@ fn a_smooth_shade_keeps_its_bends_and_paints_nothing_past_an_unextended_end() {
     assert_eq!(g.sample(1.5).1, 0.0);
 }
 
+/// The warnings of importing `package`, after checking the rectangle is left unpainted.
+fn unpainted_warnings(package: &[u8]) -> Vec<String> {
+    let r = import_idml_report(package, &|_| None).unwrap();
+    let it = rect(&r.document);
+    assert_eq!(it.fill.swatch, designcraft_color::swatch::NONE);
+    assert_eq!(it.fill.gradient_vector, None);
+    r.warnings
+}
+
 #[test]
-fn a_malformed_smooth_shade_leaves_the_item_unfilled() {
+fn a_malformed_smooth_shade_leaves_the_item_unfilled_and_says_so() {
     let mut c = axial_contents([1.0, 0.0, 0.0, 1.0, 0.0, 0.0], [&[0, 9], &[0, 9], &[0, 9], &[0, 9]], (0.0, 1.0), (true, true));
     c.truncate(c.len() - 7);
     for contents in [c, Vec::new(), vec![0xff; 70]] {
-        let d = import_idml(&package(&shade("s1", "1 0 0 1 0 0", &contents))).unwrap();
-        assert_eq!(rect(&d).fill.swatch, designcraft_color::swatch::NONE);
-        assert_eq!(rect(&d).fill.gradient_vector, None);
+        let w = unpainted_warnings(&package(&shade("s1", "1 0 0 1 0 0", &contents)));
+        assert!(w.iter().any(|w| w.starts_with("item r: its fill, a pasted smooth shade, could not be read")), "{w:?}");
     }
+}
+
+#[test]
+fn a_smooth_shade_of_another_kind_is_reported_as_unsupported() {
+    let c = axial_contents([1.0, 0.0, 0.0, 1.0, 0.0, 0.0], [&[0, 9], &[0, 9], &[0, 9], &[0, 9]], (0.0, 1.0), (true, true));
+    let radial = shade("s1", "1 0 0 1 0 0", &c).replace("AxialShade", "RadialShade");
+    let w = unpainted_warnings(&package(&radial));
+    assert!(w.iter().any(|w| w.contains("is an unsupported shade kind: RadialShade")), "{w:?}");
+}
+
+/// Contents of one sample a component, to be edited at the first function's fields.
+fn one_sample() -> Vec<u8> {
+    axial_contents([1.0, 0.0, 0.0, 1.0, 0.0, 0.0], [&[7], &[7], &[7], &[7]], (0.0, 1.0), (true, true))
+}
+/// Where the first function's fields are: its Decode pair, Size, sample byte length, samples.
+const DECODE: usize = 64 + 84;
+const SIZE: usize = 64 + 102;
+const LEN: usize = 64 + 110;
+const SAMPLES: usize = 64 + 114;
+
+#[test]
+fn a_sample_count_whose_bytes_overflow_is_refused() {
+    // 2^29 samples of 8 bits claim 0 bytes when the product wraps in 32 bits.
+    let mut c = one_sample();
+    c[SIZE..SIZE + 4].copy_from_slice(&0x2000_0000u32.to_be_bytes());
+    c[LEN..LEN + 4].copy_from_slice(&0u32.to_be_bytes());
+    c.remove(SAMPLES);
+    assert!(crate::shade::axial(&c, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]).is_err());
+}
+
+#[test]
+fn numbers_that_overflow_give_no_colour() {
+    // A Decode range across all doubles: its width is infinite, a zero sample 0 × ∞.
+    let mut c = one_sample();
+    c[DECODE..DECODE + 8].copy_from_slice(&(-1.7e308f64).to_be_bytes());
+    c[DECODE + 8..DECODE + 16].copy_from_slice(&1.7e308f64.to_be_bytes());
+    c[SAMPLES] = 0;
+    assert!(crate::shade::axial(&c, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]).is_err());
+    // A shading Domain across all doubles.
+    let mut c = one_sample();
+    let at = c.len() - 60 + 4 + 32;
+    c[at..at + 8].copy_from_slice(&(-1.7e308f64).to_be_bytes());
+    c[at + 8..at + 16].copy_from_slice(&1.7e308f64.to_be_bytes());
+    assert!(crate::shade::axial(&c, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]).is_err());
+}
+
+#[test]
+fn a_finely_sampled_shade_reads_quickly() {
+    // 100 000 samples of a straight ramp: one span, read at a bounded number of points.
+    let n = 100_000usize;
+    let ramp: Vec<u8> = (0..n).map(|i| (i * 255 / (n - 1)) as u8).collect();
+    let zero = vec![0u8; n];
+    let c = axial_contents([1.0, 0.0, 0.0, 1.0, 0.0, 0.0], [&ramp, &zero, &zero, &zero], (0.0, 1.0), (true, true));
+    let t = std::time::Instant::now();
+    let s = crate::shade::axial(&c, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]).unwrap();
+    assert_eq!(s.gradient.stops.len(), 2);
+    assert!(t.elapsed().as_secs_f64() < 2.0, "{:?}", t.elapsed());
 }

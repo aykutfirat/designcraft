@@ -271,6 +271,8 @@ struct Importer<'r> {
     hidden_swatches: HashMap<String, Swatch>,
     /// Pasted smooth shades read as gradients: their axis in the space of the items they fill.
     shade_axes: HashMap<String, [f64; 4]>,
+    /// Pasted smooth shades not drawn, and why.
+    shade_failures: HashMap<String, String>,
     color_groups: Vec<designcraft_doc::ColorGroup>,
     conditions: Vec<designcraft_doc::Condition>,
     condition_names: HashMap<String, String>,
@@ -512,6 +514,7 @@ impl<'r> Importer<'r> {
             hidden_colors: HashMap::new(),
             hidden_swatches: HashMap::new(),
             shade_axes: HashMap::new(),
+            shade_failures: HashMap::new(),
             color_groups: Vec::new(),
             conditions: Vec::new(),
             condition_names: HashMap::new(),
@@ -993,19 +996,28 @@ impl<'r> Importer<'r> {
             }
         }
         // Pasted smooth shades: an axial one is an unnamed linear gradient along its axis.
-        for e in top.iter().filter(|e| e.local() == "PastedSmoothShade" && e.get("ContentsType") == Some("AxialShade")) {
+        for e in top.iter().filter(|e| e.local() == "PastedSmoothShade") {
             let Some(id) = e.get("Self") else { continue };
+            let kind = e.get("ContentsType").unwrap_or("");
+            if kind != "AxialShade" {
+                self.shade_failures.insert(id.to_string(), format!("is an unsupported shade kind: {kind}"));
+                continue;
+            }
             let m: Vec<f64> = e.get("ContentsMatrix").unwrap_or("1 0 0 1 0 0").split_whitespace().filter_map(|v| v.parse().ok()).collect();
-            let Ok(m) = <[f64; 6]>::try_from(m) else { continue };
             let contents = e.prop_el("Contents").map(|c| base64_decode(&c.text_content())).unwrap_or_default();
-            match crate::shade::axial(&contents, m) {
+            let shade = <[f64; 6]>::try_from(m)
+                .map_err(|_| "its ContentsMatrix is not six numbers".to_string())
+                .and_then(|m| crate::shade::axial(&contents, m));
+            match shade {
                 Ok(shade) => {
                     let value = SwatchValue::Gradient { gradient: shade.gradient };
                     self.hidden_swatches
                         .insert(id.to_string(), Swatch { name: "Gradient".into(), value, locked: false, named: false, hidden: false });
                     self.shade_axes.insert(id.to_string(), shade.axis);
                 }
-                Err(why) => log::debug!("IDML: pasted smooth shade {id} not read: {why}"),
+                Err(why) => {
+                    self.shade_failures.insert(id.to_string(), format!("could not be read: {why}"));
+                }
             }
         }
         // Panel order from the root colour group.
@@ -1068,13 +1080,14 @@ impl<'r> Importer<'r> {
         o
     }
 
-    /// The axis of the pasted smooth shade `r`, if it is one; one that couldn't be read leaves the
-    /// item's `what` (fill or stroke) unpainted, which is reported.
+    /// The axis of the pasted smooth shade `r`, if it is one; one that couldn't be read, or of a
+    /// kind not supported, leaves the item's `what` (fill or stroke) unpainted, which is reported.
     fn shade_axis(&mut self, r: Option<&str>, item: &str, what: &str) -> Option<[f64; 4]> {
         let r = r.filter(|r| r.starts_with("PastedSmoothShade/"))?;
         let axis = self.shade_axes.get(r).copied();
         if axis.is_none() {
-            self.warnings.push(format!("item {item}: its {what} is a pasted smooth shade that could not be read, so it is left unpainted"));
+            let why = self.shade_failures.get(r).map_or("could not be read: it is not in the document", String::as_str);
+            self.warnings.push(format!("item {item}: its {what}, a pasted smooth shade, {why}; it is left unpainted"));
         }
         axis
     }
