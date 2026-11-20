@@ -3717,23 +3717,32 @@ fn reorder_visual(line: &[Glyph], out: &mut [PlacedGlyph], pens: &[f64], start: 
 }
 
 /// Fill a tab's gap with repeats of its leader, on a grid shared by all lines (so dots align).
+///
+/// As in InDesign a repeat is drawn when what it draws fits: the trailing spaces of a leader such
+/// as `". "` are left off the last repeat when only its dot fits before the text.
 fn tab_leader(tab: &Glyph, leader: &str, x: f64, w: f64, origin: f64, out: &mut Vec<PlacedGlyph>) {
-    let glyphs: Vec<(u32, f64)> = leader
+    let glyphs: Vec<(u32, f64, bool)> = leader
         .chars()
         .map(|c| {
             let gid = designcraft_fonts::first_glyph(&tab.face, &[c]);
-            (gid, tab.face.advance(gid) * tab.sx)
+            (gid, tab.face.advance(gid) * tab.sx, c.is_whitespace())
         })
         .collect();
     let pw: f64 = glyphs.iter().map(|g| g.1).sum();
-    if pw <= 0.01 || w < pw {
+    // The pattern's width up to the end of its last drawn glyph.
+    let trailing: f64 = glyphs.iter().rev().take_while(|g| g.2).map(|g| g.1).sum();
+    let ink = pw - trailing;
+    if pw <= 0.01 || ink <= 0.01 || w < ink {
         return;
     }
     let mut at = origin + ((x - origin) / pw).ceil() * pw;
     let end = x + w;
     let mut n = 0;
-    while at + pw <= end + 0.01 && n < 2000 {
-        for &(gid, adv) in &glyphs {
+    'repeats: while at + ink <= end + 0.01 && n < 2000 {
+        for &(gid, adv, _) in &glyphs {
+            if at + adv > end + 0.01 {
+                break 'repeats;
+            }
             out.push(PlacedGlyph {
                 rendered_char: '\t',
                 face: tab.face,

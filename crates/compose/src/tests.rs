@@ -1743,6 +1743,45 @@ fn tab_leaders_fill_the_gap() {
 }
 
 #[test]
+fn a_leader_with_trailing_space_draws_its_last_dot_when_the_dot_fits() {
+    // InDesign fits a leader's last repeat by what it draws: a `". "` leader ends with a dot right
+    // before the page number when the dot fits, even where its trailing space would not.
+    let mut doc = designcraft_doc::Document::new(&designcraft_doc::build::NewDocument::default());
+    let lid = doc.default_layer();
+    for stop in [200.0, 201.0, 202.0, 203.0, 204.0, 205.0] {
+        let pf = designcraft_doc::ParaFormat {
+            para: designcraft_doc::ParaAttrs {
+                tabs: Some(vec![designcraft_doc::TabStop { position: stop, align: TabAlign::Right, leader: ". ".into(), align_on: String::new() }]),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (_, sid) = doc
+            .add_text_frame(designcraft_doc::SpreadRef::Doc(0), designcraft_geom::Rect::new(0.0, 0.0, 300.0, 100.0), lid, "Intro\t12", pf)
+            .unwrap();
+        let cs = crate::compose_story(&doc, sid, &Default::default());
+        let line = &cs.frames[0].lines[0];
+        let leaders: Vec<&crate::PlacedGlyph> = line.glyphs.iter().filter(|g| g.len == 0 && g.visible).collect();
+        let tab = line.glyphs.iter().find(|g| g.byte == 5 && g.len > 0).unwrap();
+        let adv = |g: &crate::PlacedGlyph| g.face.get().advance(g.gid) * g.sx;
+        let space = g_space(leaders[0]);
+        let dot = leaders.iter().filter(|g| g.gid != space).map(|g| g.x + adv(g)).fold(0.0, f64::max);
+        let num_x = line.glyphs.iter().find(|g| g.byte == 6).unwrap().x;
+        let pattern = leaders.iter().take(2).map(|g| adv(g)).sum::<f64>();
+        assert!(dot <= num_x + 0.01, "stop {stop}: the last dot stays before the number");
+        // One more repeat's dot would end a pattern width further on: past the number.
+        assert!(num_x - dot < pattern - 0.01, "stop {stop}: a dot that fits is drawn ({:.2} pt left)", num_x - dot);
+        for g in &leaders {
+            assert!(g.x + adv(g) <= tab.x + tab.adv + 0.01, "stop {stop}: no leader glyph past the tab");
+        }
+    }
+}
+
+fn g_space(g: &crate::PlacedGlyph) -> u32 {
+    designcraft_fonts::first_glyph(&g.face, &[' '])
+}
+
+#[test]
 fn right_indent_tab_leaders_follow_stop_precedence_without_moving_text() {
     let text = "Intro\u{e006}12";
     let cases = [
