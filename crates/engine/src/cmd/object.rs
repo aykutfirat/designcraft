@@ -45,7 +45,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move",
             ["Object", "Transform"],
             None,
-            "{dx, dy, copy?: bool, ids?, toSpread?: a body spread index or {kind: doc|parent, index}, content?: bool (move the placed graphic or pasted-in items inside each frame; the frame stays. Default: whether the selection is content, when neither ids nor copy is given)} → {moved, ids: the objects moved (with copy, the copies)}",
+            "{dx, dy, copy?: bool, ids?, toSpread?: doc spread index | {kind: doc|parent, index} (not with content; not for a locked or nested object), content?: bool (move the placed graphic or pasted-in items inside each frame; the frame stays. Default: whether the selection is content, when neither ids nor copy is given)} → {moved, ids: the objects moved (with copy, the copies)}",
             has_selection,
             transform_move
         ),
@@ -1112,14 +1112,33 @@ fn transform_move(s: &mut Session, p: &Value) -> Result<Value> {
     let explicit = p.get("ids").is_some() || p.get("id").is_some();
     // Duplicating copies the frame; moving a content selection moves what the frame holds.
     let content = p.get("content").and_then(Value::as_bool).unwrap_or(!explicit && !copy && s.doc()?.selection.content);
+    // Read before the content branch: a `toSpread` that is never read was ignored without a word.
+    let to = opt_spread_param(p, "toSpread", "transform.move")?;
+    if let Some(r) = to {
+        if content {
+            return Err(bad("transform.move", "content moves inside its frame and cannot change spread: drop `toSpread` or move the frame"));
+        }
+        let d = &s.doc()?.doc;
+        if d.spread(r).is_none() {
+            return Err(bad("transform.move", "`toSpread` names no spread of the document"));
+        }
+        for id in &ids {
+            let loc = d.find(*id).ok_or(designcraft_doc::DocError::NoItem(*id))?;
+            // A group member or pasted-in item stays in its container, on the container's spread.
+            if loc.path.len() > 1 {
+                return Err(bad(
+                    "transform.move",
+                    format!("{id} is inside a group or frame and cannot change spread alone: move its top-level object"),
+                ));
+            }
+            // A locked object is not moved; neither is its spread changed.
+            if d.item(*id).is_some_and(|it| !unlocked(d, it)) {
+                return Err(bad("transform.move", format!("{id} is locked or on a locked layer and cannot change spread")));
+            }
+        }
+    }
     if content {
         return move_content(s, &ids, Vec2::new(dx, dy));
-    }
-    let to = opt_spread_param(p, "toSpread", "transform.move")?;
-    if let Some(r) = to
-        && s.doc()?.doc.spread(r).is_none()
-    {
-        return Err(bad("transform.move", "`toSpread` names no spread of the document"));
     }
     s.edit(|d, sel| {
         let ids = if copy {
@@ -1139,7 +1158,6 @@ fn transform_move(s: &mut Session, p: &Value) -> Result<Value> {
                 && !copy
                 && let Some(loc) = d.find(*id)
                 && loc.spread != target
-                && loc.path.len() == 1
             {
                 let it = d.remove_item_keep_story(*id)?;
                 d.insert_item(target, it, None)?;
@@ -5529,5 +5547,91 @@ mod move_to_spread_tests {
         // Absent or null: the object moves on its own spread.
         s.execute("transform.move", &json!({"ids": [id.0], "dx": 5, "dy": 0, "toSpread": null})).unwrap();
         assert_eq!(spread_of(&s, id), SpreadRef::Doc(0));
+    }
+
+    fn doc_json(s: &Session) -> Value {
+        serde_json::to_value(&*s.doc().unwrap().doc).unwrap()
+    }
+
+    /// `toSpread` refused: a BadParams error, the document as it was, no undo step.
+    fn assert_refused(s: &mut Session, p: Value) {
+        let (before, undo) = (doc_json(s), s.doc().unwrap().history.undo.len());
+        let err = s.execute("transform.move", &p).expect_err(&format!("{p} was not refused"));
+        assert!(matches!(err, crate::EngineError::BadParams { ref cmd, .. } if cmd == "transform.move"), "{p}: {err}");
+        assert_eq!(doc_json(s), before, "{p} changed the document");
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{p} left an undo step");
+    }
+
+    /// Content moves inside its frame: a `toSpread` with it was never read, and the call reported
+    /// success with nothing moved across spreads. It is refused, a bad one included.
+    #[test]
+    fn to_spread_with_content_is_refused() {
+        let (mut s, id) = two_spreads();
+        for to in [json!(1), json!("garbage"), json!({"kind": "doc", "index": 1})] {
+            assert_refused(&mut s, json!({"ids": [id.0], "content": true, "dx": 5, "dy": 5, "toSpread": to}));
+        }
+        // Content implied by a content selection (no ids, no copy).
+        s.execute("selection.set", &json!({"ids": [id.0], "content": true})).unwrap();
+        assert!(s.doc().unwrap().selection.content);
+        assert_refused(&mut s, json!({"dx": 5, "dy": 5, "toSpread": 1}));
+        assert_refused(&mut s, json!({"dx": 5, "dy": 5, "toSpread": "garbage"}));
+        // Without `toSpread` the content move still runs.
+        s.execute("transform.move", &json!({"dx": 5, "dy": 0})).unwrap();
+        assert_eq!(spread_of(&s, id), SpreadRef::Doc(0));
+    }
+
+    /// A group member stays in its group: it was reported moved and stayed on its spread.
+    #[test]
+    fn a_nested_object_cannot_change_spread_alone() {
+        let (mut s, a) = two_spreads();
+        let b = s.execute("frame.create", &json!({"rect": [200, 10, 300, 110]})).unwrap()["id"].as_u64().unwrap();
+        let g = s.execute("object.group", &json!({"ids": [a.0, b]})).unwrap()["id"].as_u64().unwrap();
+        assert!(s.doc().unwrap().doc.find(a).unwrap().path.len() > 1);
+        for copy in [false, true] {
+            assert_refused(&mut s, json!({"ids": [a.0], "dx": 5, "dy": 5, "copy": copy, "toSpread": 1}));
+            // With a top-level object too: nothing of the call happens.
+            let c = s.execute("frame.create", &json!({"rect": [400, 10, 450, 60]})).unwrap()["id"].as_u64().unwrap();
+            assert_refused(&mut s, json!({"ids": [c, a.0], "dx": 5, "dy": 5, "copy": copy, "toSpread": 1}));
+        }
+        // The group itself goes, with its members.
+        s.execute("transform.move", &json!({"ids": [g], "dx": 0, "dy": 0, "toSpread": 1})).unwrap();
+        assert_eq!(spread_of(&s, ItemId(g)), SpreadRef::Doc(1));
+        assert_eq!(spread_of(&s, a), SpreadRef::Doc(1));
+    }
+
+    /// A locked object is not moved: it changed spread (but not position) and was reported moved.
+    #[test]
+    fn a_locked_object_cannot_change_spread() {
+        let (mut s, id) = two_spreads();
+        s.execute("object.lock", &json!({"ids": [id.0]})).unwrap();
+        for copy in [false, true] {
+            assert_refused(&mut s, json!({"ids": [id.0], "dx": 5, "dy": 5, "copy": copy, "toSpread": 1}));
+        }
+        // On a locked layer too.
+        let (mut s, id) = two_spreads();
+        let layer = s.doc().unwrap().doc.item(id).unwrap().layer;
+        s.execute("layer.set", &json!({"id": layer.0, "locked": true})).unwrap();
+        assert_refused(&mut s, json!({"ids": [id.0], "dx": 5, "dy": 5, "toSpread": 1}));
+    }
+
+    /// Alt-drag across spreads: the copy lands on the target spread, moved by dx, dy; the original
+    /// stays. One undo step takes the copy away.
+    #[test]
+    fn a_copy_goes_to_a_bare_number_spread() {
+        let (mut s, id) = two_spreads();
+        let x0 = s.doc().unwrap().doc.item(id).unwrap().xf.as_coeffs()[4];
+        let undo = s.doc().unwrap().history.undo.len();
+        let r = s.execute("transform.move", &json!({"ids": [id.0], "dx": 7, "dy": 0, "copy": true, "toSpread": 1})).unwrap();
+        assert_eq!(r["moved"], 1);
+        let c = ItemId(r["ids"][0].as_u64().unwrap());
+        assert_ne!(c, id);
+        assert_eq!(spread_of(&s, id), SpreadRef::Doc(0));
+        assert_eq!(spread_of(&s, c), SpreadRef::Doc(1));
+        assert_eq!(s.doc().unwrap().doc.item(id).unwrap().xf.as_coeffs()[4], x0);
+        assert_eq!(s.doc().unwrap().doc.item(c).unwrap().xf.as_coeffs()[4], x0 + 7.0);
+        assert_eq!(s.doc().unwrap().selection.items, vec![c]);
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.doc().unwrap().doc.find(c).is_none());
     }
 }

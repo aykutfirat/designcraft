@@ -661,6 +661,63 @@ fn drag_onto_the_next_spread_snaps_to_that_guide() {
     assert!((dy - (52.0 - item.y0)).abs() < 1e-3, "dy {dy}, origin snap would not land on 52");
 }
 
+/// The last `transform.move` a drag from the centre of `item` (spread 0) to the same point on
+/// spread 1 previews.
+fn drag_to_next_spread(doc: &Document, sel: &Selection, tool: &str, item: Rect) -> (serde_json::Value, designcraft_geom::Vec2) {
+    let cache = Cache::new();
+    let layout = CanvasLayout::new(doc, false);
+    let cx = ctx(doc, sel, &cache, &layout);
+    let down = layout.to_canvas(SpreadRef::Doc(0), item.center());
+    let to = layout.to_canvas(SpreadRef::Doc(1), item.center());
+    let mut t = create(tool);
+    t.pointer(&cx, &PointerEvent::new(PointerKind::Down, down.x, down.y));
+    let actions = t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, to.x, to.y));
+    let params = match actions.last() {
+        Some(Action::Preview(cmd, p)) if cmd == "transform.move" => p.clone(),
+        other => panic!("{other:?}"),
+    };
+    (params, layout.delta_to_spread(SpreadRef::Doc(0), to - down))
+}
+
+/// `transform.move` refuses to take a group member or a locked object to another spread. Dragged
+/// over the next spread, they move on their own spread, following the pointer: no `toSpread`.
+#[test]
+fn drag_of_a_group_member_or_a_locked_object_stays_on_its_spread() {
+    let item = Rect::new(100.0, 100.0, 160.0, 140.0);
+    let two = || Document::new(&NewDocument { pages: 2, facing_pages: false, ..NewDocument::default() });
+    let check = |doc: &Document, sel: &Selection, tool: &str| {
+        let (p, d) = drag_to_next_spread(doc, sel, tool, item);
+        assert!(p.get("toSpread").is_none(), "{tool}: {p}");
+        let (dx, dy) = (p["dx"].as_f64().unwrap(), p["dy"].as_f64().unwrap());
+        assert!((dx - d.x).abs() < 1e-6 && (dy - d.y).abs() < 1e-6, "{tool}: ({dx}, {dy}) is not the origin spread's {d:?}");
+    };
+
+    // A member of a group, with Direct Selection.
+    let mut doc = two();
+    let member = add_rect(&mut doc, item);
+    let it = doc.item(member).cloned().unwrap();
+    doc.remove_item(member).unwrap();
+    let lid = doc.default_layer();
+    let gid = ItemId(doc.alloc());
+    let mut group = Item::new(gid, lid, Shape::Group, shapes::rectangle(item));
+    group.content = designcraft_doc::item::Content::Group { items: vec![Arc::new(it)] };
+    doc.insert_item(SpreadRef::Doc(0), group, None).unwrap();
+    let mut sel = Selection::items(vec![member]);
+    sel.content = true;
+    check(&doc, &sel, "directSelection");
+
+    // A selection that holds a locked object: the unlocked one is pressed and dragged.
+    let mut doc = two();
+    let free = add_rect(&mut doc, item);
+    let locked = add_rect(&mut doc, Rect::new(300.0, 100.0, 360.0, 140.0));
+    doc.item_mut(locked).unwrap().locked = true;
+    check(&doc, &Selection::items(vec![free, locked]), "selection");
+
+    // The control: the unlocked object alone crosses.
+    let (p, _) = drag_to_next_spread(&doc, &Selection::items(vec![free]), "selection", item);
+    assert_eq!(p["toSpread"], spread_json(SpreadRef::Doc(1)));
+}
+
 #[test]
 fn dimension_guide_lies_on_the_committed_side() {
     let mut problems = Vec::new();

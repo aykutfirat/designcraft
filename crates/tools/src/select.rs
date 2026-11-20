@@ -280,6 +280,13 @@ pub fn holds_content(it: &Item) -> bool {
     !it.is_group() && (matches!(it.content, Content::Graphic(_)) || it.has_nested_items())
 }
 
+/// An object a move cannot take to another spread: one inside a group or frame, or a locked one
+/// (or one on a locked layer). `transform.move` refuses `toSpread` for it.
+fn stays_on_spread(cx: &ToolContext, id: ItemId) -> bool {
+    cx.doc.find(id).is_some_and(|l| l.path.len() > 1)
+        || cx.doc.item(id).is_some_and(|it| it.locked || cx.doc.layer(it.layer).is_some_and(|l| l.locked))
+}
+
 /// Grab radius of the content grabber, in screen pixels.
 const GRABBER_PX: f64 = 9.0;
 
@@ -857,8 +864,11 @@ impl Tool for SelectionTool {
                         }
                     }
                     // Snap on the spread under the pointer. Shift uses that spread's view rotation.
-                    // Content stays in its frame, on the frame's spread.
-                    let target = if content { origin_spread } else { cx.layout.spread_at(p).map(|(s, _)| s).unwrap_or(origin_spread) };
+                    // Content stays in its frame, on the frame's spread. So does a group member (it
+                    // stays in its group), and a locked object: `transform.move` refuses to change
+                    // their spread, so the whole drag moves on the origin spread.
+                    let stays = content || exclude.iter().any(|i| stays_on_spread(cx, *i));
+                    let target = if stays { origin_spread } else { cx.layout.spread_at(p).map(|(s, _)| s).unwrap_or(origin_spread) };
                     // 180 degrees keeps the screen axis. 90 and 270 swap it into the other spread axis.
                     let odd_turn = cx.layout.slot(target).is_some_and(|slot| slot.rotation % 2 == 1);
                     let spread_x_locked = if odd_turn { screen_y_locked } else { screen_x_locked };
