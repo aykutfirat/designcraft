@@ -401,17 +401,28 @@ pub struct Contour {
     /// The frame path of an outline taken from a placed graphic: the frame clips the graphic, so
     /// the outline counts only within it (empty: no clip).
     pub clip: Vec<Vec<Point>>,
-    pub offset: f64,
+    /// The distance text keeps from the outline: top, left, bottom, right (all four the same for
+    /// outlines other than a box; a box takes each side's offset and may take a negative one).
+    pub offsets: [f64; 4],
 }
 
 /// Points a contour outline may have; a larger outline wraps around its bounding box.
 const MAX_CONTOUR_POINTS: usize = 8192;
 
 impl Contour {
-    /// The outline of `path` (after `to_inner`), flattened; None if it is empty or too detailed.
+    /// The outline of `path` (after `to_inner`), flattened, keeping `offset` from it all round; None
+    /// if it is empty or too detailed.
     fn of(path: &designcraft_geom::BezPath, to_inner: designcraft_geom::Affine, offset: f64) -> Option<Contour> {
         let rings = flatten_rings(path, to_inner)?;
-        offset.is_finite().then_some(Contour { rings, clip: Vec::new(), offset: offset.max(0.0) })
+        offset.is_finite().then_some(Contour { rings, clip: Vec::new(), offsets: [offset.max(0.0); 4] })
+    }
+
+    /// The outline of `path` (after `to_inner`), flattened, keeping each side's offset of `offsets`
+    /// (top, left, bottom, right) from it, as a bounding-box wrap does; None if it is empty or too
+    /// detailed, or an offset is not finite.
+    fn of_box(path: &designcraft_geom::BezPath, to_inner: designcraft_geom::Affine, offsets: [f64; 4]) -> Option<Contour> {
+        let rings = flatten_rings(path, to_inner)?;
+        offsets.iter().all(|o| o.is_finite()).then_some(Contour { rings, clip: Vec::new(), offsets })
     }
 
     /// This outline counted only within `frame` (after `to_inner`); unclipped if the frame is
@@ -426,7 +437,25 @@ impl Contour {
     /// The outline mapped by `a`.
     fn transformed(self, a: designcraft_geom::Affine) -> Contour {
         let map = |rings: Vec<Vec<Point>>| rings.into_iter().map(|r| r.into_iter().map(|p| a * p).collect()).collect();
-        Contour { rings: map(self.rings), clip: map(self.clip), offset: self.offset }
+        // Each side's offset goes to the side its outward direction turns to (a quarter turn for
+        // vertical type), scaled with it.
+        let linear = a.with_translation(designcraft_geom::Vec2::ZERO);
+        let mut offsets = self.offsets;
+        let outward = [(0.0, -1.0), (-1.0, 0.0), (0.0, 1.0), (1.0, 0.0)];
+        for (&(x, y), &v) in outward.iter().zip(&self.offsets) {
+            let w = linear * Point::new(x, y);
+            let side = if w.x.abs() > w.y.abs() {
+                if w.x < 0.0 { 1 } else { 3 }
+            } else if w.y < 0.0 {
+                0
+            } else {
+                2
+            };
+            if let Some(o) = offsets.get_mut(side) {
+                *o = v * w.to_vec2().hypot();
+            }
+        }
+        Contour { rings: map(self.rings), clip: map(self.clip), offsets }
     }
 
     fn bounds(&self) -> Rect {
@@ -435,20 +464,29 @@ impl Contour {
             Some(c) => r.intersect(c),
             None => r,
         };
-        r.inflate(self.offset, self.offset)
+        let [t, l, b, rt] = self.offsets;
+        let x0 = r.x0 - l;
+        let y0 = r.y0 - t;
+        Rect::new(x0, y0, (r.x1 + rt).max(x0), (r.y1 + b).max(y0))
     }
 
     /// Horizontal extent of the outline (offset included) within the band `y0..y1`: the band is
     /// widened by the offset, the outline's x-range there is limited to the clip's x-range there,
     /// then widened by the offset too.
     fn band_extent(&self, y0: f64, y1: f64) -> Option<(f64, f64)> {
-        let (y0, y1) = (y0 - self.offset, y1 + self.offset);
+        let [top, left, bottom, right] = self.offsets;
+        // The outline reaches `bottom` further down and `top` further up.
+        let (y0, y1) = (y0 - bottom, y1 + top);
+        if y0 > y1 {
+            return None;
+        }
         let (mut lo, mut hi) = rings_band_extent(&self.rings, y0, y1)?;
         if !self.clip.is_empty() {
             let (a, b) = rings_band_extent(&self.clip, y0, y1)?;
             (lo, hi) = (lo.max(a), hi.min(b));
         }
-        (lo <= hi).then_some((lo - self.offset, hi + self.offset))
+        let (lo, hi) = (lo - left, hi + right);
+        (lo <= hi).then_some((lo, hi))
     }
 }
 
@@ -532,7 +570,7 @@ pub fn graphic_exclusion(it: &Item, xf: Affine, inv: Affine, left_page: bool) ->
 fn wrap_exclusion(
     wrap: &designcraft_doc::TextWrap,
     b: Rect,
-    outline: impl FnOnce() -> Option<(designcraft_geom::BezPath, Option<designcraft_geom::BezPath>)>,
+    outline: impl FnOnce() -> Option<ContourOutline>,
     xf: Affine,
     inv: Affine,
     left_page: bool,
@@ -552,8 +590,11 @@ fn wrap_exclusion(
         let contour = matches!(wrap.mode, WrapMode::BoundingBox | WrapMode::Contour).then_some(custom);
         return Exclusion { rect, mode: wrap.mode, side, contour, after: None };
     }
-    let contour = if wrap.mode == WrapMode::Contour { outline() } else { None }.and_then(|(path, frame)| {
-        let c = Contour::of(&path, inv * xf, o[0])?;
+    let contour = if wrap.mode == WrapMode::Contour { outline() } else { None }.and_then(|(path, frame, boxed)| {
+        // A box (the graphic's bounds, or the frame of an empty frame or of a Graphic Frame
+        // contour) keeps each side's offset, as a bounding-box wrap does; other outlines the Top
+        // offset all round.
+        let c = if boxed { Contour::of_box(&path, inv * xf, o)? } else { Contour::of(&path, inv * xf, o[0])? };
         Some(match frame {
             Some(frame) => c.within(&frame, inv * xf),
             None => c,
@@ -563,12 +604,19 @@ fn wrap_exclusion(
     Exclusion { rect, mode: wrap.mode, side, contour, after: None }
 }
 
+/// A contour wrap's outline in an item's inner space, the frame path that clips an outline taken
+/// from a placed graphic, and whether the outline is a box that keeps each side's offset.
+type ContourOutline = (designcraft_geom::BezPath, Option<designcraft_geom::BezPath>, bool);
+
 /// The outline a contour wrap `wrap` around frame `it` follows, in the frame's inner space, and
 /// for an outline taken from the placed graphic, the frame path that clips it. Bounding Box
 /// follows the part of the placed graphic the frame shows; Same As Clipping follows the graphic's
 /// clipping path when it has one; detected edges and alpha channels follow the outline traced from
 /// the image when there is one; otherwise (and for image paths) the frame's path (as other frames do).
-fn contour_path(it: &Item, wrap: &designcraft_doc::TextWrap) -> (designcraft_geom::BezPath, Option<designcraft_geom::BezPath>) {
+/// The graphic's bounds, and the frame path of a frame with no graphic or of a Graphic Frame
+/// contour, are boxes: they keep the four offsets (an empty text frame wrapped by its shape keeps
+/// its Right offset from the text beside it).
+fn contour_path(it: &Item, wrap: &designcraft_doc::TextWrap) -> ContourOutline {
     let kind = wrap.contour;
     let frame = designcraft_geom::corners::apply(&it.path, &it.corners);
     if matches!(kind, designcraft_doc::ContourType::DetectEdges | designcraft_doc::ContourType::AlphaChannel)
@@ -576,19 +624,20 @@ fn contour_path(it: &Item, wrap: &designcraft_doc::TextWrap) -> (designcraft_geo
     {
         let mut path = traced.to_bezpath();
         path.apply_affine(g.xf);
-        return (path, Some(frame));
+        return (path, Some(frame), false);
     }
     if kind == designcraft_doc::ContourType::SameAsClipping
         && let Some((path, _)) = it.graphic().and_then(|g| g.clip_region())
     {
-        return (path, Some(frame));
+        return (path, Some(frame), false);
     }
     if kind == designcraft_doc::ContourType::BoundingBox
         && let Some(r) = it.graphic().and_then(|g| g.shown_bounds(it.inner_bounds()))
     {
-        return (designcraft_geom::kurbo::Shape::to_path(&r, 0.1), Some(frame));
+        return (designcraft_geom::kurbo::Shape::to_path(&r, 0.1), Some(frame), true);
     }
-    (frame, None)
+    let boxed = it.graphic().is_none() || kind == designcraft_doc::ContourType::GraphicFrame;
+    (frame, None, boxed)
 }
 
 /// One frame of the thread, ready for composition.

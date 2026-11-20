@@ -734,6 +734,28 @@ fn an_image_contour_stops_at_its_frame() {
     assert!((low.x0 - 254.0).abs() < 0.5, "{}", low.x0);
 }
 
+/// An empty frame wrapped by its shape (a drop-cap box: Contour, Top 0, Left 0, Bottom −12,
+/// Right 9) keeps each side's offset as a bounding-box wrap does: the text beside it starts 9 pt
+/// off its right edge (it touched the edge: only the Top offset was kept all round), and the
+/// negative Bottom offset lets the line whose top is within 12 pt of its foot run full width.
+#[test]
+fn an_empty_frame_wrapped_by_its_shape_keeps_each_side_offset() {
+    let text = [LOREM; 2].join(" ");
+    let (mut d, sid, _) = doc_with(&text, Rect::new(0.0, 0.0, 300.0, 800.0), ParaAttrs::default());
+    add_wrap_objects(&mut d, &[(Rect::new(0.0, 0.0, 60.0, 60.0), [0.0, 0.0, -12.0, 9.0], WrapMode::Contour)]);
+    let ex = &frame_specs(&d, sid)[0].exclusions[0];
+    assert_eq!(ex.rect, Rect::new(0.0, 0.0, 69.0, 48.0));
+    let cs = compose_story(&d, sid, &ComposeOptions::default());
+    let lines = &cs.frames[0].lines;
+    let beside: Vec<&Line> = lines.iter().filter(|l| l.baseline - l.ascent < 48.0).collect();
+    assert!(beside.len() >= 3, "{} lines beside the box", beside.len());
+    for l in &beside {
+        assert!((l.x0 - 69.0).abs() < 1e-6, "line at {} starts at {}", l.baseline, l.x0);
+    }
+    let below = lines.iter().find(|l| l.baseline - l.ascent >= 48.0).unwrap();
+    assert!(below.x0 < 1e-6 && below.baseline - below.ascent < 60.0, "line at {} starts at {}", below.baseline, below.x0);
+}
+
 /// A clipping path (Detect Edges with a large inset) that overhangs its frame: a Same As
 /// Clipping wrap follows it only within the frame.
 #[test]
