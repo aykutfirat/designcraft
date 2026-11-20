@@ -8,7 +8,8 @@
 /// - `story.layout.cells`: `story.layout {cells: true}` gives each table part (one per frame column
 ///   the table prints in) the cells it shows: `{row, column, page, rect}` in page space.
 /// - `table.sourceId`: a table imported from IDML keeps its `Self` id, reported as `sourceId` by
-///   `story.layout`, `table.get` and `document.inspect`.
+///   `story.layout`, `table.get` and `document.inspect`; a copy (paste, Duplicate, a duplicated spread)
+///   has none, so each `Self` names one object.
 pub const CAPABILITIES: &[&str] = &["story.layout.cells", "table.sourceId"];
 
 /// Whether this build has capability `name`.

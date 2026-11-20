@@ -75,6 +75,8 @@ fn renumber(dst: &mut designcraft_doc::Document, src: &designcraft_doc::Document
     let new_id = ItemId(dst.alloc());
     maps.items.insert(old, new_id);
     it.id = new_id;
+    // A copy never had the `Self` its original was imported with.
+    it.source_id.clear();
     if let Some(m) = it.media.as_mut()
         && let Some(p) = m.poster
     {
@@ -88,6 +90,7 @@ fn renumber(dst: &mut designcraft_doc::Document, src: &designcraft_doc::Document
                 let n = StoryId(dst.alloc());
                 let mut st = src.story(tf.story).cloned().unwrap_or_else(|| Story::new(n));
                 st.id = n;
+                st.forget_source_ids();
                 let mut assets = HashMap::new();
                 for a in designcraft_doc::story_asset_refs(&st) {
                     if let Some(na) = dst.adopt_asset(src, a)

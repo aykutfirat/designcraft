@@ -31,6 +31,7 @@ pub mod page;
 pub mod ruby;
 pub mod selection;
 mod slice;
+mod source_ids;
 pub mod story;
 pub mod styles;
 mod swatch_refs;
