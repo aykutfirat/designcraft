@@ -1063,6 +1063,25 @@ fn round_trips_tables() {
     assert_eq!(bt.options.alt_rows.as_ref().map(|a| a.first_color.as_str()), Some("Brand"));
 }
 
+/// A table keeps the `Self` id it had in the IDML, so a tool can find it again in the next
+/// build of the same file; a table made in DesignCraft has none.
+#[test]
+fn an_imported_table_keeps_its_self_id() {
+    let story = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:Story xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="16.0">
+<Story Self="s1"><ParagraphStyleRange><CharacterStyleRange>
+<Table Self="tbPlans" HeaderRowCount="0" FooterRowCount="0"><Row Self="tbPlansRow0" Name="0"/><Column Self="tbPlansColumn0" Name="0"/><Cell Self="tbPlansi0" Name="0:0"/></Table>
+<Table HeaderRowCount="0" FooterRowCount="0"><Row Name="0"/><Column Name="0"/><Cell Name="0:0"/></Table>
+</CharacterStyleRange></ParagraphStyleRange></Story>
+</idPkg:Story>"#;
+    let d = import_idml(&fixture_with_story(story)).unwrap();
+    let s = d.stories.values().find(|s| s.tables.len() == 2).expect("the story with two tables");
+    let mut ids: Vec<&str> = s.tables.values().map(|t| t.source_id.as_str()).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, ["", "tbPlans"], "a table without a Self keeps none");
+    assert!(designcraft_doc::Table::new(1, 1, 1, 0, 0, 72.0).source_id.is_empty());
+}
+
 #[test]
 fn imports_and_round_trips_explicit_cell_border_overrides() {
     // Hand-written IDML: the outer cell edge may explicitly suppress or replace the

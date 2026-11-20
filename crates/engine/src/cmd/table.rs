@@ -403,7 +403,7 @@ fn table_specs() -> Vec<CommandSpec> {
         }),
         cmd!(noundo "table.nextCell", "Next Cell", [], None, "{}", in_cell, |s, _| step_cell(s, true)),
         cmd!(noundo "table.prevCell", "Previous Cell", [], None, "{}", in_cell, |s, _| step_cell(s, false)),
-        cmd!(query "table.get", "Get Table", [], None, "{story?, table?, rows?: [a,b] | row?, cols?: [a,b] | col?} → rows, columns, cells (text, spans, fill), options", in_table_or_ids, get),
+        cmd!(query "table.get", "Get Table", [], None, "{story?, table?, rows?: [a,b] | row?, cols?: [a,b] | col?} → rows, columns, cells (text, spans, fill), options, sourceId (the table's Self in the IDML it was imported from, when it was)", in_table_or_ids, get),
     ]
 }
 
@@ -1556,6 +1556,7 @@ fn get(s: &mut Session, p: &Value) -> Result<Value> {
         "story": g.story.0, "table": g.table, "anchor": st.doc.story(g.story).and_then(|x| x.table_anchor(g.table)),
         "rows": t.rows, "columns": t.columns, "headerRows": t.header_rows(), "footerRows": t.footer_rows(),
         "cells": cells, "options": t.options, "range": g.range, "style": t.style,
+        "sourceId": (!t.source_id.is_empty()).then_some(&t.source_id),
     }))
 }
 

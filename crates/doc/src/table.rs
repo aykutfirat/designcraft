@@ -374,6 +374,10 @@ pub struct Table {
     /// Applied table style ("" = [Basic Table]).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub style: String,
+    /// The table's `Self` id in the IDML it was imported from, so an outside tool can find the
+    /// same table again in the next build of that file ("" when it wasn't imported).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source_id: String,
 }
 
 /// A rectangular range of cells (inclusive).
@@ -415,6 +419,7 @@ impl Table {
             cells: vec![Cell::default(); n],
             options: TableOptions::default(),
             style: String::new(),
+            source_id: String::new(),
         }
     }
 

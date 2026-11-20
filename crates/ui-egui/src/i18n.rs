@@ -3482,6 +3482,7 @@ const TABLE: &[(&str, [&str; 5])] = &[
     ("Spanish", ["Spanish", "Espagnol", "Spanish", "Spanish", "西班牙语"]),
     ("Story Editor", ["Story Editor", "Mode éditeur", "Story Editor", "Story Editor", "文章编辑器"]),
     ("Story Layout", ["Story Layout", "Mise en page de l'article", "Story Layout", "Story Layout", "文章版面"]),
+    ("Capabilities", ["Capabilities", "Fonctionnalités", "Capabilities", "Capabilities", "功能"]),
     ("Swedish", ["Swedish", "Suédois", "Swedish", "Swedish", "瑞典语"]),
     ("Thick - Thick", ["Thick - Thick", "Épais - épais", "Thick - Thick", "Thick - Thick", "粗线－粗线"]),
     ("Thick - Thin", ["Thick - Thin", "Épais - fin", "Thick - Thin", "Thick - Thin", "粗线－细线"]),
