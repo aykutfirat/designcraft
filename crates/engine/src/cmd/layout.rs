@@ -75,7 +75,6 @@ fn adjust_layout(d: &mut designcraft_doc::Document, before: &[(designcraft_doc::
     }
 }
 
-/// Horizontal distance from `x` to a margin box (0 inside).
 /// A page command's `sideChange`: what the objects of a page that changes side do (default: they
 /// keep their place on the page).
 fn side_change(cmd: &str, p: &Value) -> Result<designcraft_doc::build::SideChange> {
@@ -85,6 +84,7 @@ fn side_change(cmd: &str, p: &Value) -> Result<designcraft_doc::build::SideChang
     }
 }
 
+/// Horizontal distance from `x` to a margin box (0 inside).
 fn dist(r: designcraft_geom::Rect, x: f64) -> f64 {
     if x < r.x0 {
         r.x0 - x
@@ -121,7 +121,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Insert Pages…",
             ["Layout", "Pages"],
             Some("Cmd+Shift+P"),
-            "{count?: 1, after?: page index (default: last), parent?: id|\"A-Parent\"|\"A\"|null, sideChange?: keepOffset (default) | outerEdge} — sideChange: what a facing page's objects across its left or right edge do when the page changes side. keepOffset: they keep their place on the page (art off a right page's outer edge then hangs over the spine). outerEdge: an object across (or beyond) one of those edges keeps crossing that same edge by the same amount, outer stays outer and spine stays spine: reflected across the page's centre line, art mirrored, pictures, text frames and groups holding them only moved, text wrap sides and left/right offsets swapped; objects within the page's width or across both edges stay put; right after any number of inserts and deletes",
+            "{count?: 1, after?: page index (default: last), parent?: id|\"A-Parent\"|\"A\"|null, sideChange?: keepOffset (default) | outerEdge} — objects stay with their page (the one their centre is over, or the nearest outer page on the pasteboard): pages inserted inside a spread no longer take the objects hanging off the pages beside them. sideChange: what a facing page's objects across its left or right edge do when the page changes side. keepOffset: they keep their place on the page (art off a right page's outer edge then hangs over the spine). outerEdge: an object across (or beyond) one of those edges keeps crossing that same edge by the same amount, outer stays outer and spine stays spine (an edge with no page beside it, as on a lone page, counts as outer): reflected across the page's centre line, art mirrored; pictures, text frames, groups holding them, and locked objects or objects on a locked layer only moved; text wrap sides and left/right offsets swapped (a moved object's custom wrap path and its offsets stay); objects within the page's width or across both edges stay put, and none lands on another page; right after any number of inserts and deletes",
             has_doc,
             |s, p| {
                 let side = side_change("layout.pages.insert", p)?;
@@ -165,7 +165,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Pages",
             ["Layout", "Pages"],
             None,
-            "{pages: [index], sideChange?: keepOffset (default) | outerEdge (as layout.pages.insert)}",
+            "{pages: [index], sideChange?: keepOffset (default) | outerEdge (as layout.pages.insert)} — the objects of the pages that stay move with their pages",
             has_doc,
             |s, p| {
                 let side = side_change("layout.pages.delete", p)?;
@@ -187,7 +187,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Pages…",
             ["Layout", "Pages"],
             None,
-            "{from, to, sideChange?: keepOffset (default) | outerEdge (as layout.pages.insert)}",
+            "{from, to: page indexes (a page moved between the pages of a spread that doesn't shuffle joins it; one moved out of such a spread leaves it), sideChange?: keepOffset (default) | outerEdge (as layout.pages.insert)}",
             has_doc,
             |s, p| {
                 let side = side_change("layout.pages.move", p)?;

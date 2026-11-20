@@ -397,3 +397,283 @@ fn text_wrap_follows_a_reflected_object() {
     }
     check(&s, &[art, pic], "after an insert and a delete");
 }
+
+/// The page ids of the document, in page order.
+fn page_ids(s: &Session) -> Vec<PageId> {
+    let d = &s.doc().expect("doc").doc;
+    (0..d.page_count()).filter_map(|a| d.page(a).map(|p| p.id)).collect()
+}
+
+/// A lone page's art past an edge with no page beside it counts as past an outer edge: it never
+/// lands on the page that comes to stand beside it, however many inserts follow.
+#[test]
+fn a_lone_pages_art_never_lands_on_another_page() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"pages": 4})).unwrap();
+    let w = s.doc().unwrap().doc.settings.page_width;
+    // [1] [2 3] [4]: page 4 is a lone left page, page 1 a lone right page; each object's centre
+    // is on the pasteboard past the edge with no page beside it.
+    let last = add(&mut s, 3, [w - 100.0, 100.0, w + 300.0, 200.0], Kind::Art, true);
+    let first = add(&mut s, 0, [-300.0, 100.0, 100.0, 200.0], Kind::Art, true);
+    let at = |s: &Session, o: &Obj| {
+        let (page, side, _, x0, x1, mirrored) = place(&s.doc().unwrap().doc, o.id);
+        assert_eq!(page, o.page, "{o:?} left its page");
+        (side, x0.round(), x1.round(), mirrored)
+    };
+    run(&mut s, "layout.pages.insert", json!({"after": 0, "sideChange": "outerEdge"}));
+    // Page 4 is now the right page of [4 5]: past its outer edge already.
+    assert_eq!(at(&s, &last), (PageSide::Right, w - 100.0, w + 300.0, false));
+    run(&mut s, "layout.pages.insert", json!({"after": 0, "sideChange": "outerEdge"}));
+    // A lone left page again, at the end: past its outer edge.
+    assert_eq!(at(&s, &last), (PageSide::Left, -300.0, 100.0, true));
+    // A page moved in front of page 1 makes it the left page of [2 3]: past its outer edge
+    // already. One more makes it the right page: past its new outer edge.
+    run(&mut s, "layout.pages.move", json!({"from": 1, "to": 0, "sideChange": "outerEdge"}));
+    assert_eq!(at(&s, &first), (PageSide::Left, -300.0, 100.0, false));
+    run(&mut s, "layout.pages.move", json!({"from": 2, "to": 0, "sideChange": "outerEdge"}));
+    assert_eq!(at(&s, &first), (PageSide::Right, w - 100.0, w + 300.0, true));
+    for k in 0..4 {
+        run(&mut s, "layout.pages.insert", json!({"after": k, "sideChange": "outerEdge"}));
+        at(&s, &last);
+        at(&s, &first);
+    }
+    s.doc().unwrap().doc.check().expect("a sound document");
+}
+
+/// The fixture the review of this change used: the doodle with three more objects past edges,
+/// single-sided or with a spread that doesn't shuffle.
+fn review_fixture(mode: &str) -> Session {
+    let (mut s, _) = doodle(mode == "rtl");
+    if mode == "single" {
+        run(&mut s, "layout.documentSetup", json!({"facingPages": false}));
+    }
+    let w = s.doc().unwrap().doc.settings.page_width;
+    add(&mut s, 1, [-300.0, 100.0, 100.0, 200.0], Kind::Art, true);
+    add(&mut s, 3, [-250.0, 300.0, 50.0, 400.0], Kind::Picture, true);
+    add(&mut s, 2, [w - 50.0, 300.0, w + 250.0, 400.0], Kind::Art, true);
+    if mode == "keep" {
+        s.edit(|d, _| {
+            Arc::make_mut(&mut d.spreads[2]).allow_shuffle = false;
+            Ok(())
+        })
+        .unwrap();
+    }
+    s
+}
+
+/// Without `sideChange` the page commands allocate ids exactly as before this change (the
+/// numbers are the ones the earlier engine gave), so a document's ids don't drift.
+#[test]
+fn the_default_path_allocates_ids_as_before() {
+    let steps = [
+        ("layout.pages.insert", json!({"after": 0, "count": 1})),
+        ("layout.pages.insert", json!({"after": 2, "count": 2})),
+        ("layout.pages.insert", json!({"after": 3, "count": 1})),
+        ("layout.pages.delete", json!({"pages": [1]})),
+        ("layout.pages.move", json!({"from": 3, "to": 0})),
+        ("layout.section", json!({"page": 3, "startNumber": 4})),
+        ("layout.documentSetup", json!({"startPage": 2})),
+        ("layout.documentSetup", json!({"pages": 16})),
+        ("layout.pages.delete", json!({"pages": [0, 2]})),
+    ];
+    let was: [(&str, [u64; 10]); 3] = [
+        ("ltr", [43, 50, 59, 67, 74, 93, 100, 106, 127, 134]),
+        ("rtl", [48, 55, 64, 72, 79, 98, 105, 111, 132, 139]),
+        ("single", [52, 63, 77, 91, 103, 127, 139, 151, 188, 202]),
+        // With a spread that doesn't shuffle the earlier engine put pages after it in front of it
+        // (see `pages_never_jump_a_spread_that_does_not_shuffle`), so one more spread is made.
+    ];
+    let ltr_spreads: [&[u64]; 10] = [
+        &[15, 16, 17, 18, 19],
+        &[45, 46, 47, 48, 49, 50],
+        &[53, 54, 55, 56, 57, 58, 59],
+        &[61, 62, 63, 64, 65, 66, 67],
+        &[68, 69, 70, 71, 72, 73, 74],
+        &[87, 88, 89, 90, 91, 92, 93],
+        &[94, 95, 96, 97, 98, 99, 100],
+        &[101, 102, 103, 104, 105, 106],
+        &[120, 121, 122, 123, 124, 125, 126, 127],
+        &[128, 129, 130, 131, 132, 133, 134],
+    ];
+    for (mode, next) in was {
+        let mut s = review_fixture(mode);
+        for i in 0..=steps.len() {
+            if i > 0 {
+                let (c, p) = &steps[i - 1];
+                run(&mut s, c, p.clone());
+            }
+            let d = serde_json::to_value(&s.doc().unwrap().doc).unwrap();
+            assert_eq!(d["nextId"], json!(next[i]), "{mode} after {i} steps");
+            if mode == "ltr" {
+                let ids: Vec<u64> = d["spreads"].as_array().unwrap().iter().map(|sp| sp["id"].as_u64().unwrap()).collect();
+                assert_eq!(ids, ltr_spreads[i], "spread ids after {i} steps");
+            }
+        }
+    }
+}
+
+/// Art hanging off the outer side of a spread's first page, centre on the pasteboard, stays with
+/// its page when pages are inserted in front of it and deleted again (it moved onto the first
+/// new page before, and was deleted with it).
+fn art_survives_an_insert_then_delete(setup: Option<Value>) {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"pages": 5})).unwrap();
+    if let Some(p) = setup {
+        run(&mut s, "layout.documentSetup", p);
+    }
+    let (a, x) = {
+        let d = &s.doc().unwrap().doc;
+        let a = (1..d.page_count()).find(|&a| d.page_loc(a).is_some_and(|(_, pi)| pi == 0)).expect("a spread's first page");
+        let (si, _) = d.page_loc(a).expect("page");
+        let p = d.page(a).expect("page");
+        let w = d.settings.page_width;
+        // Off the side away from the page beside it.
+        let leftmost = d.spreads[si].pages.iter().all(|q| q.x >= p.x);
+        (a, if leftmost { [-300.0, 100.0] } else { [w - 100.0, w + 300.0] })
+    };
+    let o = add(&mut s, a, [x[0], 100.0, x[1], 200.0], Kind::Art, false);
+    run(&mut s, "layout.pages.insert", json!({"after": a - 1, "count": 2}));
+    check(&s, std::slice::from_ref(&o), "after the insert");
+    run(&mut s, "layout.pages.delete", json!({"pages": [a, a + 1]}));
+    assert!(s.doc().unwrap().doc.item(o.id).is_some(), "the art was deleted with a new page");
+    check(&s, std::slice::from_ref(&o), "after the delete");
+}
+
+#[test]
+fn art_before_a_spreads_first_page_survives_an_insert_then_delete() {
+    art_survives_an_insert_then_delete(None);
+}
+
+#[test]
+fn right_to_left_art_survives_an_insert_then_delete() {
+    art_survives_an_insert_then_delete(Some(json!({"binding": "rightToLeft"})));
+}
+
+#[test]
+fn single_sided_art_survives_an_insert_then_delete() {
+    art_survives_an_insert_then_delete(Some(json!({"facingPages": false})));
+}
+
+/// `from` and `to` are page indexes even when a spread doesn't shuffle: a page moved out of such
+/// a spread leaves it, one moved between its pages joins it, and the page order is the one asked.
+#[test]
+fn moving_pages_around_a_spread_that_does_not_shuffle() {
+    let fixed = || {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"pages": 5})).unwrap();
+        s.edit(|d, _| {
+            Arc::make_mut(&mut d.spreads[1]).allow_shuffle = false;
+            Ok(())
+        })
+        .unwrap();
+        let ids = page_ids(&s);
+        (s, ids)
+    };
+    let (mut s, p) = fixed();
+    run(&mut s, "layout.pages.move", json!({"from": 4, "to": 0}));
+    assert_eq!(page_ids(&s), [p[4], p[0], p[1], p[2], p[3]]);
+    s.doc().unwrap().doc.check().expect("sound");
+    // Page 3 of the fixed spread [2 3] leaves it for the front.
+    let (mut s, p) = fixed();
+    let o = add(&mut s, 2, [100.0, 100.0, 200.0, 200.0], Kind::Art, false);
+    run(&mut s, "layout.pages.move", json!({"from": 2, "to": 0}));
+    assert_eq!(page_ids(&s), [p[2], p[0], p[1], p[3], p[4]]);
+    check(&s, std::slice::from_ref(&o), "moved out of the fixed spread");
+    // Page 5 goes between the fixed spread's pages and joins it.
+    let (mut s, p) = fixed();
+    run(&mut s, "layout.pages.move", json!({"from": 4, "to": 2}));
+    assert_eq!(page_ids(&s), [p[0], p[1], p[4], p[2], p[3]]);
+    let d = &s.doc().unwrap().doc;
+    assert_eq!(d.page_loc(2).map(|(si, _)| d.spreads[si].pages.len()), Some(3));
+    d.check().expect("sound");
+    assert!(s.execute("layout.pages.move", &json!({"from": 5, "to": 0})).is_err());
+    // A spread that doesn't shuffle holds at most 10 pages: a page from outside can't join one
+    // that is full, and nothing changes; one of its own pages moves within it.
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"pages": 12})).unwrap();
+    s.edit(|d, _| {
+        for k in 0..8 {
+            d.page_to_spread(3 + k, 1)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(s.doc().unwrap().doc.spreads[1].pages.len(), 10);
+    let before = page_ids(&s);
+    assert!(s.execute("layout.pages.move", &json!({"from": 11, "to": 5})).is_err());
+    assert_eq!(page_ids(&s), before);
+    run(&mut s, "layout.pages.move", json!({"from": 3, "to": 5}));
+    assert_eq!(s.doc().unwrap().doc.spreads[1].pages.len(), 10);
+    assert_eq!(page_ids(&s)[5], before[3]);
+}
+
+/// A locked object, or one on a locked layer, is only moved, never mirrored.
+#[test]
+fn locked_art_is_moved_not_mirrored() {
+    for layer in [false, true] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"pages": 3})).unwrap();
+        let w = s.doc().unwrap().doc.settings.page_width;
+        let o = add(&mut s, 2, [w - 200.0, 100.0, w + 100.0, 300.0], Kind::Art, true);
+        s.edit(|d, _| {
+            if layer {
+                d.layers.iter_mut().for_each(|l| l.locked = true);
+            } else if let Some(it) = d.item_mut(o.id) {
+                it.locked = true;
+            }
+            Ok(())
+        })
+        .unwrap();
+        run(&mut s, "layout.pages.insert", json!({"after": 0, "sideChange": "outerEdge"}));
+        let (page, side, _, x0, x1, mirrored) = place(&s.doc().unwrap().doc, o.id);
+        assert_eq!((page, side, mirrored), (o.page, PageSide::Left, false), "layer locked: {layer}");
+        assert!((x0 + 100.0).abs() < 1e-6 && (x1 - 200.0).abs() < 1e-6, "{x0}..{x1}");
+    }
+}
+
+/// A moved picture's custom wrap path follows the unflipped picture, so its offsets and sides
+/// stay as they are too; a mirrored shape's path is mirrored with it and its offsets swap.
+#[test]
+fn a_custom_wrap_path_and_its_offsets_agree() {
+    use designcraft_doc::{WrapMode, WrapSide};
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"pages": 3})).unwrap();
+    let w = s.doc().unwrap().doc.settings.page_width;
+    let pic = add(&mut s, 2, [w - 200.0, 100.0, w + 100.0, 300.0], Kind::Picture, true);
+    let art = add(&mut s, 2, [w - 200.0, 400.0, w + 100.0, 600.0], Kind::Art, true);
+    s.edit(|d, _| {
+        for id in [pic.id, art.id] {
+            let it = d.item_mut(id).unwrap();
+            it.wrap.mode = WrapMode::BoundingBox;
+            it.wrap.offsets = [1.0, 2.0, 3.0, 4.0];
+            it.wrap.side = WrapSide::LeftSide;
+            it.wrap.path = Some(triangle(Rect::new(0.0, 0.0, 50.0, 50.0)));
+        }
+        Ok(())
+    })
+    .unwrap();
+    let wrap = |s: &Session, id: ItemId| s.doc().unwrap().doc.item(id).unwrap().wrap.clone();
+    let before = wrap(&s, pic.id);
+    run(&mut s, "layout.pages.insert", json!({"after": 0, "sideChange": "outerEdge"}));
+    assert_eq!(wrap(&s, pic.id), before, "the moved picture's wrap stays");
+    let a = wrap(&s, art.id);
+    assert_eq!((a.offsets, a.side, a.path.is_some()), ([1.0, 4.0, 3.0, 2.0], WrapSide::RightSide, true));
+    check(&s, &[pic, art], "after an insert");
+}
+
+/// Pages after a spread that doesn't shuffle stay after it when an insert shifts the pages in
+/// front of it by one (the earlier engine paired the page before it with the page after it and
+/// put that pair in front of it).
+#[test]
+fn pages_never_jump_a_spread_that_does_not_shuffle() {
+    let mut s = review_fixture("keep");
+    let before = page_ids(&s);
+    let r = s.execute("layout.pages.insert", &json!({"after": 0, "count": 1})).unwrap();
+    let mut want = before.clone();
+    let new = page_ids(&s).into_iter().find(|p| !before.contains(p)).expect("a new page");
+    want.insert(1, new);
+    assert_eq!(page_ids(&s), want, "{r}");
+    let d = &s.doc().unwrap().doc;
+    assert!(d.spreads.iter().all(|sp| sp.pages.len() <= 2));
+    d.check().expect("sound");
+}

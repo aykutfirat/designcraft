@@ -1,7 +1,7 @@
 //! Creating documents (File → New → Document), presets, and page/spread structure edits
 //! (insert/delete/move pages, repagination into spreads, parents).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use designcraft_geom::{Affine, Unit, units};
@@ -298,20 +298,51 @@ impl Document {
     /// [`Document::repaginate`], with `side` saying what a page's items past its outer edge do
     /// when the page changes side.
     pub fn repaginate_with(&mut self, side: SideChange) {
+        self.repaginate_beside(side, None);
+    }
+
+    /// Whether each page of a spread that shuffles has a page beside it on its left and on its
+    /// right, by page id: what [`SideChange::OuterEdge`] reads as the page's spine edges.
+    fn beside(&self, side: SideChange) -> Option<BTreeMap<PageId, [bool; 2]>> {
+        if side == SideChange::KeepOffset {
+            return None;
+        }
+        let mut out = BTreeMap::new();
+        for sp in &self.spreads {
+            for p in &sp.pages {
+                out.insert(p.id, beside_of(sp, p));
+            }
+        }
+        Some(out)
+    }
+
+    /// [`Document::repaginate_with`], with the pages beside each page taken from `before` (the
+    /// spreads before a command split, joined or flattened them) where it has the page.
+    fn repaginate_beside(&mut self, side: SideChange, before: Option<BTreeMap<PageId, [bool; 2]>>) {
         let odd: Vec<bool> = (0..self.page_count()).map(|i| self.page_number(i) % 2 == 1).collect();
         // Collect pages with their items (items in page-relative coordinates) and their numbers' parity.
         let mut pages: Vec<(Page, Vec<Arc<Item>>)> = Vec::new();
         let mut parity: Vec<bool> = Vec::new();
+        // Whether each page had a page beside it on its left and on its right.
+        let mut beside: Vec<[bool; 2]> = Vec::new();
+        // Whether each page comes right after a spread that doesn't shuffle: it never shares a
+        // spread with the page before that spread.
+        let mut breaks: Vec<bool> = Vec::new();
+        let mut after_kept = false;
         let mut kept: Vec<(usize, Arc<Spread>)> = Vec::new();
+        let locked: BTreeSet<LayerId> = self.layers.iter().filter(|l| l.locked).map(|l| l.id).collect();
         let mut abs = 0;
         for sp in self.spreads.drain(..) {
             if !sp.allow_shuffle && sp.pages.len() > 1 {
                 abs += sp.pages.len();
                 kept.push((pages.len(), sp));
+                after_kept = true;
                 continue;
             }
-            for _ in &sp.pages {
+            for p in &sp.pages {
                 parity.push(odd.get(abs).copied().unwrap_or(abs % 2 == 0));
+                beside.push(before.as_ref().and_then(|b| b.get(&p.id)).copied().unwrap_or_else(|| beside_of(&sp, p)));
+                breaks.push(std::mem::take(&mut after_kept));
                 abs += 1;
             }
             let mut sp = Arc::unwrap_or_clone(sp);
@@ -331,9 +362,11 @@ impl Document {
         let facing = self.settings.facing_pages;
         let rtl = facing && self.settings.right_to_left_binding;
         let mut spreads: Vec<Spread> = Vec::new();
-        let mut cur: Vec<(Page, Vec<Arc<Item>>)> = Vec::new();
+        // Each item with whether it was reflected for [`SideChange::OuterEdge`].
+        type Placed = Vec<(Arc<Item>, bool)>;
+        let mut cur: Vec<(Page, Placed)> = Vec::new();
         let total = pages.len();
-        let flush = |cur: &mut Vec<(Page, Vec<Arc<Item>>)>, spreads: &mut Vec<Spread>, id: SpreadId| {
+        let flush = |cur: &mut Vec<(Page, Placed)>, spreads: &mut Vec<Spread>, id: SpreadId| {
             if cur.is_empty() {
                 return;
             }
@@ -355,13 +388,19 @@ impl Document {
                 sp.pages.push(p);
             }
             sp.relayout();
-            for (p, items) in sp.pages.iter().zip(all_items) {
-                for it in items {
+            let mut placed = Vec::new();
+            for (pi, (p, items)) in sp.pages.iter().zip(all_items).enumerate() {
+                for (it, reflected) in items {
+                    // A reflected object never lands on another page: if its centre would, it
+                    // goes back where it was (reflecting again undoes it).
+                    let lands = sp.page_at_x(p.x + it.bounds().center().x) != Some(pi);
+                    let it = if reflected && lands { reflect(it, p.width, &locked) } else { it };
                     let mut it = Arc::unwrap_or_clone(it);
                     it.xf = Affine::translate((p.x, 0.0)) * it.xf;
-                    sp.items.push(Arc::new(it));
+                    placed.push(Arc::new(it));
                 }
             }
+            sp.items = placed;
             spreads.push(sp);
         };
         for (i, (mut p, items)) in pages.into_iter().enumerate() {
@@ -372,15 +411,20 @@ impl Document {
                 let odd = parity.get(i).copied().unwrap_or(i % 2 == 0);
                 let was = p.side;
                 p.side = if odd != rtl { PageSide::Right } else { PageSide::Left };
-                let items = match side {
-                    SideChange::OuterEdge if was != p.side => items.into_iter().map(|it| follow_outer_edge(it, p.width, was, p.side)).collect(),
-                    _ => items,
-                };
+                let nb = beside.get(i).copied().unwrap_or([true, true]);
+                let items: Placed = items
+                    .into_iter()
+                    .map(|it| match side {
+                        SideChange::OuterEdge if follows_edge(it.bounds(), p.width, was, p.side, nb) => (reflect(it, p.width, &locked), true),
+                        _ => (it, false),
+                    })
+                    .collect();
                 let starts = if rtl { PageSide::Right } else { PageSide::Left };
                 // A right page closes its spread, so two right pages in a row (a section restart
                 // at an even position) never share one.
                 let after_ending = cur.last().is_some_and(|(q, _)| q.side != starts);
-                if (p.side == starts || after_ending) && !cur.is_empty() {
+                let after_kept = breaks.get(i).copied().unwrap_or(false);
+                if (p.side == starts || after_ending || after_kept) && !cur.is_empty() {
                     let id = SpreadId(self.alloc());
                     flush(&mut cur, &mut spreads, id);
                 }
@@ -390,7 +434,7 @@ impl Document {
                     flush(&mut cur, &mut spreads, id);
                 }
             } else {
-                cur.push((p, items));
+                cur.push((p, items.into_iter().map(|it| (it, false)).collect()));
                 let id = SpreadId(self.alloc());
                 flush(&mut cur, &mut spreads, id);
             }
@@ -429,6 +473,7 @@ impl Document {
         let template = self.page(at.saturating_sub(1).min(n.saturating_sub(1))).cloned();
         let (cols, gutter, margins) =
             template.as_ref().map(|t| (t.columns.count, t.columns.gutter, t.margins)).unwrap_or((1, 12.0, Margins::uniform(36.0)));
+        let before = self.beside(side);
         let mut ids = Vec::new();
         let new_pages: Vec<Page> = (0..count)
             .map(|_| {
@@ -449,7 +494,7 @@ impl Document {
                 let mut sp = Spread { id, pages: new_pages, items: vec![], parent: None, allow_shuffle: true };
                 sp.relayout();
                 self.spreads.insert(si, Arc::new(sp));
-                self.repaginate_with(side);
+                self.repaginate_beside(side, before);
                 return Ok(ids);
             }
             l => l,
@@ -459,11 +504,12 @@ impl Document {
                 // Split the spread before page `pi` and put the new pages between the parts, each
                 // part with its pages' items. Spliced into one spread, an item hanging off a page's
                 // edge could have its centre over a new page beside it and move onto it.
-                let back_id = SpreadId(self.alloc());
-                let mid_id = SpreadId(self.alloc());
+                // The parts keep the spread's id for now: repaginating gives every spread that
+                // shuffles a new one, so ids are allocated as before the split.
                 let sp = Arc::unwrap_or_clone(self.spreads.remove(si));
-                let (front, back) = split_spread(sp, pi, back_id);
-                let mut mid = Spread { id: mid_id, pages: new_pages, items: vec![], parent: None, allow_shuffle: true };
+                let placeholder = sp.id;
+                let (front, back) = split_spread(sp, pi, placeholder);
+                let mut mid = Spread { id: placeholder, pages: new_pages, items: vec![], parent: None, allow_shuffle: true };
                 mid.relayout();
                 let mut at = si;
                 for part in [front, mid, back] {
@@ -489,7 +535,7 @@ impl Document {
                 self.spreads.push(Arc::new(sp));
             }
         }
-        self.repaginate_with(side);
+        self.repaginate_beside(side, before);
         Ok(ids)
     }
 
@@ -511,6 +557,7 @@ impl Document {
         if pages.len() >= self.page_count() {
             return Err(DocError::Invalid("a document needs at least one page".into()));
         }
+        let before = self.beside(side);
         let mut doomed: Vec<(usize, usize)> = pages.iter().filter_map(|p| self.page_loc(*p)).collect();
         doomed.sort();
         doomed.dedup();
@@ -541,7 +588,7 @@ impl Document {
             });
         }
         self.spreads.retain(|s| !s.pages.is_empty());
-        self.repaginate_with(side);
+        self.repaginate_beside(side, before);
         Ok(())
     }
 
@@ -561,26 +608,94 @@ impl Document {
         }
         // Flatten to single-page spreads, reorder, repaginate. Each page keeps its side through
         // the flattening, so the last step sees which pages changed side.
+        // A page moved between the pages of a spread that doesn't shuffle joins it: at most 10.
+        let t = if to >= from { to.saturating_add(1) } else { to };
+        let joins = self.page_loc(t).and_then(|(si, pi)| self.spreads.get(si).map(|sp| (si, pi, sp)));
+        if let Some((si, pi, sp)) = joins
+            && pi > 0
+            && !sp.allow_shuffle
+            && sp.pages.len() >= 10
+            && self.page_loc(from).map(|l| l.0) != Some(si)
+        {
+            return Err(DocError::Invalid("a spread holds at most 10 pages".into()));
+        }
+        let before = self.beside(side);
         let sides: BTreeMap<PageId, PageSide> = self.spreads.iter().flat_map(|sp| sp.pages.iter().map(|p| (p.id, p.side))).collect();
         let facing = self.settings.facing_pages;
         self.settings.facing_pages = false;
         self.repaginate();
-        // A spread that doesn't shuffle stays whole, so there can be fewer spreads than pages.
-        if from >= self.spreads.len() || to >= self.spreads.len() {
+        // Every page that shuffles is now a spread of its own; a spread that doesn't shuffle stays
+        // whole, so pages are found by page index, not spread index.
+        let Some(unit) = self.take_page(from) else {
             self.settings.facing_pages = facing;
             self.repaginate();
-            return Err(DocError::NoPage(from.max(to)));
+            return Err(DocError::NoPage(from));
+        };
+        match self.page_loc(to) {
+            // Before a spread's first page, or at the end: a spread of its own.
+            Some((si, 0)) => self.spreads.insert(si, Arc::new(unit)),
+            None => self.spreads.push(Arc::new(unit)),
+            // Between the pages of a spread that doesn't shuffle: into that spread.
+            Some((si, pi)) => {
+                let Spread { pages, items, .. } = unit;
+                let moved: Vec<(PageId, f64)> = pages.iter().map(|p| (p.id, p.x)).collect();
+                let Some(sp) = self.spreads.get_mut(si).map(Arc::make_mut) else {
+                    return Err(DocError::NoPage(to));
+                };
+                edit_pages(sp, |ps| {
+                    for (k, p) in pages.into_iter().enumerate() {
+                        ps.insert(pi + k, p);
+                    }
+                });
+                let dx = moved.first().and_then(|(id, x)| sp.pages.iter().find(|p| p.id == *id).map(|p| p.x - x)).unwrap_or(0.0);
+                for it in items {
+                    let mut it = Arc::unwrap_or_clone(it);
+                    it.xf = Affine::translate((dx, 0.0)) * it.xf;
+                    sp.items.push(Arc::new(it));
+                }
+            }
         }
-        let sp = self.spreads.remove(from);
-        self.spreads.insert(to, sp);
         for sp in &mut self.spreads {
             for p in &mut Arc::make_mut(sp).pages {
                 p.side = sides.get(&p.id).copied().unwrap_or(p.side);
             }
         }
         self.settings.facing_pages = facing;
-        self.repaginate_with(side);
+        self.repaginate_beside(side, before);
         Ok(())
+    }
+
+    /// Take absolute page `abs` out of its spread as a spread of its own, with the objects on it
+    /// (an object belongs to the page its centre is over, or the nearest outer page on the
+    /// pasteboard). The rest of a spread that doesn't shuffle closes up, its objects moving with
+    /// their pages.
+    fn take_page(&mut self, abs: usize) -> Option<Spread> {
+        let (si, pi) = self.page_loc(abs)?;
+        if self.spreads.get(si)?.pages.len() == 1 {
+            return Some(Arc::unwrap_or_clone(self.spreads.remove(si)));
+        }
+        let sp = Arc::make_mut(self.spreads.get_mut(si)?);
+        let (mine, rest): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut sp.items).into_iter().partition(|it| sp.page_at_x(it.bounds().center().x) == Some(pi));
+        sp.items = rest;
+        let page = sp.pages.get(pi)?.clone();
+        edit_pages(sp, |ps| {
+            ps.remove(pi);
+        });
+        // The page's own spread keeps the old spread's id until it is repaginated.
+        let mut unit = Spread { id: sp.id, pages: vec![page], items: vec![], parent: None, allow_shuffle: true };
+        let x = unit.pages.first().map_or(0.0, |p| p.x);
+        unit.relayout();
+        let dx = unit.pages.first().map_or(0.0, |p| p.x) - x;
+        unit.items = mine
+            .into_iter()
+            .map(|it| {
+                let mut it = Arc::unwrap_or_clone(it);
+                it.xf = Affine::translate((dx, 0.0)) * it.xf;
+                Arc::new(it)
+            })
+            .collect();
+        Some(unit)
     }
 
     /// Move absolute page `abs` (with the objects on it) to the end of spread `to`, which stops
@@ -822,18 +937,31 @@ pub enum SideChange {
     KeepOffset,
     /// An object across one of the page's left and right edges (or on the pasteboard beyond one)
     /// keeps crossing that same edge, by the same amount: outer stays outer, spine stays spine.
-    /// The object is reflected across the page's vertical centre line: art that holds no picture
-    /// and no text is mirrored; pictures, text frames and groups holding either are only moved.
-    /// Its text wrap follows (left and right offsets and sides swap). Objects within the page's
-    /// width (crossing only the top or bottom edge, or none) and objects across both edges stay
-    /// where they are. A group is one object. Reflecting twice gives the object back, so any
-    /// number of inserts and deletes keeps every object with its page and on the right edge.
+    /// The edge of a lone page with no page beside it counts as outer. The object is reflected
+    /// across the page's vertical centre line: art that holds no picture and no text is
+    /// mirrored; pictures, text frames, groups holding either, and locked objects or objects on
+    /// a locked layer are only moved. Its text wrap follows (left and right offsets and sides
+    /// swap; a moved object's custom wrap path and offsets stay as they are). Objects within the
+    /// page's width (crossing only the top or bottom edge, or none) and objects across both edges
+    /// stay where they are, and no object is reflected onto another page. A group is one object.
+    /// Reflecting twice gives the object back, so any number of inserts and deletes keeps every
+    /// object with its page.
     OuterEdge,
 }
 
-/// Whether an object shows a picture or text (or is a form field or media), in itself or in an
-/// object nested in it: such an object is moved, never mirrored.
-fn holds_picture_or_text(it: &Item) -> bool {
+/// Whether page `p` of spread `sp` has a page against its left edge and against its right edge
+/// (a pair bound right to left lays its first page out on the right).
+fn beside_of(sp: &Spread, p: &Page) -> [bool; 2] {
+    /// Gap (pt) still read as pages touching.
+    const EPS: f64 = 0.5;
+    let left = sp.pages.iter().any(|q| q.id != p.id && (q.x + q.width - p.x).abs() < EPS);
+    let right = sp.pages.iter().any(|q| q.id != p.id && (q.x - (p.x + p.width)).abs() < EPS);
+    [left, right]
+}
+
+/// Whether an object must only be moved, never mirrored: it shows a picture or text (or is a
+/// form field or media), or it or its layer is locked, in itself or in an object nested in it.
+fn moves_only(it: &Item, locked_layers: &BTreeSet<LayerId>) -> bool {
     /// Objects looked at before an object counts as holding something (a hostile file's nesting).
     const MAX_SEEN: usize = 100_000;
     let mut stack: Vec<&Item> = vec![it];
@@ -843,7 +971,12 @@ fn holds_picture_or_text(it: &Item) -> bool {
         if seen > MAX_SEEN {
             return true;
         }
-        if matches!(it.content, crate::item::Content::Text(_) | crate::item::Content::Graphic(_)) || it.form_field.is_some() || it.media.is_some() {
+        if matches!(it.content, crate::item::Content::Text(_) | crate::item::Content::Graphic(_))
+            || it.form_field.is_some()
+            || it.media.is_some()
+            || it.locked
+            || locked_layers.contains(&it.layer)
+        {
             return true;
         }
         stack.extend(it.children().iter().map(|c| c.as_ref()));
@@ -851,9 +984,14 @@ fn holds_picture_or_text(it: &Item) -> bool {
     false
 }
 
-/// A text wrap seen in a mirror: its left and right offsets and sides swap.
-fn mirror_wrap(w: &mut crate::item::TextWrap) {
+/// A text wrap seen in a mirror: its left and right offsets and sides swap. A custom wrap path
+/// (offsets already in it) of an object that is only moved stays as it is, offsets and sides
+/// too, so path and offsets agree; a mirrored object's path is mirrored with the object.
+fn mirror_wrap(w: &mut crate::item::TextWrap, mirrored: bool) {
     use crate::item::WrapSide;
+    if !mirrored && w.path.is_some() {
+        return;
+    }
     w.offsets.swap(1, 3);
     w.side = match w.side {
         WrapSide::LeftSide => WrapSide::RightSide,
@@ -864,38 +1002,50 @@ fn mirror_wrap(w: &mut crate::item::TextWrap) {
 
 /// Mirror the text wraps of `it`, its placed graphic and the objects nested in it (to a bounded
 /// depth: a hostile file's nesting).
-fn mirror_wraps(it: &mut Item, depth: usize) {
-    mirror_wrap(&mut it.wrap);
+fn mirror_wraps(it: &mut Item, mirrored: bool, depth: usize) {
+    mirror_wrap(&mut it.wrap, mirrored);
     if let crate::item::Content::Graphic(g) = &mut it.content {
-        mirror_wrap(&mut g.wrap);
+        mirror_wrap(&mut g.wrap, mirrored);
     }
     if depth >= MAX_PARENT_DEPTH {
         return;
     }
     if let Some(children) = it.children_mut() {
         for c in children {
-            mirror_wraps(Arc::make_mut(c), depth + 1);
+            mirror_wraps(Arc::make_mut(c), mirrored, depth + 1);
         }
     }
 }
 
-/// Object `it`, in the coordinates of a page `width` wide, after the page went from side `was` to
-/// side `now` ([`SideChange::OuterEdge`]).
-fn follow_outer_edge(it: Arc<Item>, width: f64, was: PageSide, now: PageSide) -> Arc<Item> {
+/// Whether an object with bounds `b`, in the coordinates of a page `width` wide that went from
+/// side `was` to side `now`, is reflected ([`SideChange::OuterEdge`]): it crosses (or is beyond)
+/// exactly one of the page's left and right edges, and the edge of the same kind is now the other
+/// one. An edge is outer when it is the page's outer edge or no page was beside it (a lone page);
+/// an outer edge's objects go to the new outer edge, a spine edge's to the new spine edge.
+/// `beside`: whether a page was beside the page on its left and on its right.
+fn follows_edge(b: designcraft_geom::Rect, width: f64, was: PageSide, now: PageSide, beside: [bool; 2]) -> bool {
     /// Rounding allowed at an edge (pt): art set flush with an edge has not crossed it.
     const EPS: f64 = 0.01;
-    let b = it.bounds();
     if !(b.x0.is_finite() && b.x1.is_finite() && width.is_finite()) {
-        return it;
+        return false;
     }
     let sides_swap = matches!((was, now), (PageSide::Right, PageSide::Left) | (PageSide::Left, PageSide::Right));
     let past_left = b.x0 < -EPS;
     let past_right = b.x1 > width + EPS;
-    // Across or beyond exactly one of the left and right edges.
     if !sides_swap || past_left == past_right {
-        return it;
+        return false;
     }
-    let mirror = !holds_picture_or_text(&it);
+    // A left page's outer edge is its left edge, a right page's its right edge.
+    let outer = if past_left { was == PageSide::Left || !beside[0] } else { was == PageSide::Right || !beside[1] };
+    let goes_left = if outer { now == PageSide::Left } else { now == PageSide::Right };
+    goes_left != past_left
+}
+
+/// Object `it`, in the coordinates of a page `width` wide, reflected across the page's vertical
+/// centre line: mirrored, or only moved when [`moves_only`]. Reflecting twice gives it back.
+fn reflect(it: Arc<Item>, width: f64, locked_layers: &BTreeSet<LayerId>) -> Arc<Item> {
+    let b = it.bounds();
+    let mirror = !moves_only(&it, locked_layers);
     let m = if mirror {
         // Mirrored about the page's vertical centre line.
         Affine::translate((width, 0.0)) * Affine::scale_non_uniform(-1.0, 1.0)
@@ -905,7 +1055,7 @@ fn follow_outer_edge(it: Arc<Item>, width: f64, was: PageSide, now: PageSide) ->
     };
     let mut it = Arc::unwrap_or_clone(it);
     it.xf = m * it.xf;
-    mirror_wraps(&mut it, 0);
+    mirror_wraps(&mut it, mirror, 0);
     Arc::new(it)
 }
 
