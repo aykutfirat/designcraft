@@ -12,10 +12,13 @@
 ///   has none, so each `Self` names one object.
 /// - `layout.pages.sideChange`: `layout.pages.insert`, `.delete`, `.move`, `layout.section`,
 ///   `layout.numberingOptions` and `layout.documentSetup` take `sideChange: "outerEdge"`: when a
-///   facing page changes side, an object across one of its left and right edges crosses the same
-///   edge by the same amount (outer stays outer, spine stays spine, a lone page's edges outer; art
-///   mirrored, pictures, text and locked objects moved; wrap sides and offsets swap), and every object stays with its page however many pages
-///   a session inserts or deletes.
+///   facing page changes side, an object with its centre on the page that crosses one of its left
+///   and right edges crosses the same edge by the same amount (outer stays outer, spine stays
+///   spine, by the page's side); one on the pasteboard goes past the new outer edge, or past
+///   whichever edge has no page beside it; art mirrored, pictures, text and locked objects moved;
+///   wrap sides and offsets swap. Every object stays with its page, except one whose page moves
+///   between two pages of a spread that doesn't shuffle with no free edge: the command lists it
+///   in `changedPage`.
 pub const CAPABILITIES: &[&str] = &["story.layout.cells", "table.sourceId", "layout.pages.sideChange"];
 
 /// Whether this build has capability `name`.

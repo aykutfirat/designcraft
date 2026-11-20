@@ -84,6 +84,22 @@ fn side_change(cmd: &str, p: &Value) -> Result<designcraft_doc::build::SideChang
     }
 }
 
+/// A page command's result `v` with `changedPage`: the objects `sideChange: outerEdge` could not
+/// keep with their page (left out when there are none).
+fn with_changed_page(v: Value, ids: &[designcraft_doc::ItemId]) -> Value {
+    if ids.is_empty() {
+        return v;
+    }
+    let ids: Vec<u64> = ids.iter().map(|i| i.0).collect();
+    match v {
+        Value::Object(mut o) => {
+            o.insert("changedPage".into(), json!(ids));
+            Value::Object(o)
+        }
+        _ => json!({"changedPage": ids}),
+    }
+}
+
 /// Horizontal distance from `x` to a margin box (0 inside).
 fn dist(r: designcraft_geom::Rect, x: f64) -> f64 {
     if x < r.x0 {
@@ -121,7 +137,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Insert Pages…",
             ["Layout", "Pages"],
             Some("Cmd+Shift+P"),
-            "{count?: 1, after?: page index (default: last), parent?: id|\"A-Parent\"|\"A\"|null, sideChange?: keepOffset (default) | outerEdge} — objects stay with their page (the one their centre is over, or the nearest outer page on the pasteboard): pages inserted inside a spread no longer take the objects hanging off the pages beside them. sideChange: what a facing page's objects across its left or right edge do when the page changes side. keepOffset: they keep their place on the page (art off a right page's outer edge then hangs over the spine). outerEdge: an object across (or beyond) one of those edges keeps crossing that same edge by the same amount, outer stays outer and spine stays spine (an edge with no page beside it, as on a lone page, counts as outer): reflected across the page's centre line, art mirrored; pictures, text frames, groups holding them, and locked objects or objects on a locked layer only moved; text wrap sides and left/right offsets swapped (a moved object's custom wrap path and its offsets stay); objects within the page's width or across both edges stay put, and none lands on another page; right after any number of inserts and deletes",
+            "{count?: 1, after?: page index (default: last), parent?: id|\"A-Parent\"|\"A\"|null, sideChange?: keepOffset (default) | outerEdge} — objects stay with their page (the one their centre is over, or the nearest outer page on the pasteboard): pages inserted inside a spread no longer take the objects hanging off the pages beside them. sideChange: what a facing page's objects across its left or right edge do when the page changes side. keepOffset: they keep their place on the page (art off a right page's outer edge then hangs over the spine). outerEdge: every object stays with its page. One with its centre on the page that crosses one of those edges keeps crossing that same edge by the same amount, outer stays outer and spine stays spine (by the page's side); one on the pasteboard goes past the new outer edge (or stays past its edge when the page keeps its side), or past the other edge when a page now lies beside that one: reflected across the page's centre line, art mirrored; pictures, text frames, groups holding them, and locked objects or objects on a locked layer only moved; text wrap sides and left/right offsets swapped (a moved object's custom wrap path and its offsets stay); objects within the page's width, or across both edges with their centre on the page, stay put. → {pages, total, changedPage?: [id]: objects that could not stay with their page (none here; a page moved between two pages of a spread that doesn't shuffle has no free edge)}",
             has_doc,
             |s, p| {
                 let side = side_change("layout.pages.insert", p)?;
@@ -131,8 +147,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 let after = p.get("after").and_then(Value::as_u64).map(|v| usize::try_from(v).unwrap_or(usize::MAX)).unwrap_or(n.saturating_sub(1));
                 let parent = parent_ref("layout.pages.insert", &st.doc, p.get("parent"))?.unwrap_or_else(|| st.doc.parents.first().map(|x| x.id));
                 s.edit(|d, _| {
-                    let ids = d.insert_pages_with(Some(after), count, parent, side)?;
-                    Ok(json!({"pages": ids.len(), "total": d.page_count()}))
+                    let (ids, changed) = d.insert_pages_with(Some(after), count, parent, side)?;
+                    Ok(with_changed_page(json!({"pages": ids.len(), "total": d.page_count()}), &changed))
                 })
             }
         ),
@@ -165,7 +181,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Pages",
             ["Layout", "Pages"],
             None,
-            "{pages: [index], sideChange?: keepOffset (default) | outerEdge (as layout.pages.insert)} — the objects of the pages that stay move with their pages",
+            "{pages: [index], sideChange?: keepOffset (default) | outerEdge (as layout.pages.insert)} → null, or {changedPage: [id]} with outerEdge (as layout.pages.insert) — the objects of the pages that stay move with their pages",
             has_doc,
             |s, p| {
                 let side = side_change("layout.pages.delete", p)?;
@@ -175,10 +191,10 @@ pub fn specs() -> Vec<CommandSpec> {
                     .map(|a| a.iter().filter_map(Value::as_u64).map(|v| v as usize).collect())
                     .unwrap_or_default();
                 s.edit(|d, sel| {
-                    d.delete_pages_with(&pages, side)?;
+                    let changed = d.delete_pages_with(&pages, side)?;
                     sel.items.retain(|i| d.item(*i).is_some());
                     sel.text = sel.text.filter(|t| d.story(t.story).is_some());
-                    ok()
+                    Ok(with_changed_page(Value::Null, &changed))
                 })
             }
         ),
@@ -187,15 +203,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Pages…",
             ["Layout", "Pages"],
             None,
-            "{from, to: page indexes (a page moved between the pages of a spread that doesn't shuffle joins it; one moved out of such a spread leaves it), sideChange?: keepOffset (default) | outerEdge (as layout.pages.insert)}",
+            "{from, to: page indexes (a page moved between the pages of a spread that doesn't shuffle joins it; one moved out of such a spread leaves it), sideChange?: keepOffset (default) | outerEdge (as layout.pages.insert)} → null, or {changedPage: [id]} with outerEdge: the moved page's objects on the pasteboard when it joins such a spread between two pages",
             has_doc,
             |s, p| {
                 let side = side_change("layout.pages.move", p)?;
                 let from = p.get("from").and_then(Value::as_u64).ok_or_else(|| bad("layout.pages.move", "missing from"))? as usize;
                 let to = p.get("to").and_then(Value::as_u64).ok_or_else(|| bad("layout.pages.move", "missing to"))? as usize;
                 s.edit(|d, _| {
-                    d.move_page_with(from, to, side)?;
-                    ok()
+                    let changed = d.move_page_with(from, to, side)?;
+                    Ok(with_changed_page(Value::Null, &changed))
                 })
             }
         ),
@@ -456,13 +472,14 @@ pub fn specs() -> Vec<CommandSpec> {
                         }
                     }
                     // Number of Pages: add at the end (with the last page's parent) or remove from the end.
+                    let mut changed = Vec::new();
                     if let Some(n) = pages {
                         let have = d.page_count();
                         if n > have {
                             let parent = d.page_loc(have - 1).and_then(|(si, pi)| d.spreads[si].pages[pi].parent);
-                            d.insert_pages_with(Some(have - 1), n - have, parent, side)?;
+                            changed.extend(d.insert_pages_with(Some(have - 1), n - have, parent, side)?.1);
                         } else if n < have {
-                            d.delete_pages_with(&(n..have).collect::<Vec<_>>(), side)?;
+                            changed.extend(d.delete_pages_with(&(n..have).collect::<Vec<_>>(), side)?);
                         }
                     }
                     let w = p.get("width").and_then(Value::as_f64);
@@ -502,14 +519,17 @@ pub fn specs() -> Vec<CommandSpec> {
                         d.unmark_matching_local_margins();
                         d.sync_parent_margins();
                     }
-                    d.repaginate_with(side);
+                    changed.extend(d.repaginate_with(side));
                     if let Some(b) = before {
                         adjust_layout(d, &b);
                     }
                     for (si, pi, old) in liquid_before {
                         super::liquid::apply(d, designcraft_doc::SpreadRef::Doc(si), pi, old);
                     }
-                    Ok(document_setup(d))
+                    changed.sort();
+                    changed.dedup();
+                    changed.retain(|id| d.item(*id).is_some());
+                    Ok(with_changed_page(document_setup(d), &changed))
                 })
             }
         ),
@@ -607,8 +627,8 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| {
                 let edit = SectionEdit::parse("layout.section", s, p)?;
                 s.edit(|d, _| {
-                    edit.apply(d);
-                    Ok(json!({"names": (0..d.page_count()).map(|i| d.page_name(i)).collect::<Vec<_>>()}))
+                    let changed = edit.apply(d);
+                    Ok(with_changed_page(json!({"names": (0..d.page_count()).map(|i| d.page_name(i)).collect::<Vec<_>>()}), &changed))
                 })
             }
         ),
@@ -645,11 +665,12 @@ pub fn specs() -> Vec<CommandSpec> {
                     None => None,
                 };
                 s.edit(|d, _| {
-                    section.apply(d);
+                    let changed = section.apply(d);
                     if let Some(chapter) = &chapter {
                         chapter.apply(d);
                     }
-                    Ok(json!({"names": (0..d.page_count()).map(|i| d.page_name(i)).collect::<Vec<_>>(), "chapter": d.chapter_label()}))
+                    let names = (0..d.page_count()).map(|i| d.page_name(i)).collect::<Vec<_>>();
+                    Ok(with_changed_page(json!({"names": names, "chapter": d.chapter_label()}), &changed))
                 })
             }
         ),
@@ -1084,14 +1105,14 @@ impl SectionEdit {
         })
     }
 
-    fn apply(&self, d: &mut designcraft_doc::Document) {
+    /// Returns the objects `sideChange: outerEdge` could not keep with their page.
+    fn apply(&self, d: &mut designcraft_doc::Document) -> Vec<designcraft_doc::ItemId> {
         let start = self.start;
         // Page 1 always starts a section.
         if self.remove && start != 0 {
             d.sections.retain(|x| x.start != start);
             // The pages after it follow the previous section's numbers again.
-            d.repaginate_with(self.side);
-            return;
+            return d.repaginate_with(self.side);
         }
         let mut sec = d.sections.iter().find(|x| x.start == start).cloned().unwrap_or(designcraft_doc::Section {
             start,
@@ -1120,7 +1141,7 @@ impl SectionEdit {
         d.sections.push(sec);
         d.sections.sort_by_key(|x| x.start);
         // Facing pages take their sides from their numbers: odd on the right.
-        d.repaginate_with(self.side);
+        d.repaginate_with(self.side)
     }
 }
 

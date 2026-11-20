@@ -677,3 +677,233 @@ fn pages_never_jump_a_spread_that_does_not_shuffle() {
     assert!(d.spreads.iter().all(|sp| sp.pages.len() <= 2));
     d.check().expect("sound");
 }
+
+/// An object across a page's spine edge with its centre on the page is judged by the page's
+/// side alone, lone page or not: it stays across the spine edge however the page comes to
+/// stand alone or beside another, and comes back to its place when the page does.
+#[test]
+fn a_spine_object_on_a_page_that_stands_alone_stays_across_the_spine() {
+    for (rtl, pages) in [(false, 5), (true, 4)] {
+        for ops in [
+            vec![json!({"cmd": "layout.pages.insert", "after": 0}), json!({"cmd": "layout.pages.delete", "pages": [1]})],
+            vec![json!({"cmd": "layout.pages.insert", "after": 0}), json!({"cmd": "layout.pages.insert", "after": 0})],
+        ] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"pages": pages})).unwrap();
+            if rtl {
+                run(&mut s, "layout.documentSetup", json!({"binding": "rightToLeft"}));
+            }
+            let last = pages - 1;
+            let w = s.doc().unwrap().doc.settings.page_width;
+            // The last page sits in a pair; its spine edge is the one against the facing page.
+            let spine_left = s.doc().unwrap().doc.page(last).unwrap().side == PageSide::Right;
+            let x = if spine_left { [-40.0, 200.0] } else { [w - 200.0, w + 40.0] };
+            let o = add(&mut s, last, [x[0], 500.0, x[1], 600.0], Kind::Picture, true);
+            for op in &ops {
+                let mut p = op.clone();
+                let cmd = p["cmd"].as_str().unwrap().to_string();
+                p.as_object_mut().unwrap().remove("cmd");
+                p["sideChange"] = json!("outerEdge");
+                run(&mut s, &cmd, p);
+                let (page, side, w, x0, x1, _) = place(&s.doc().unwrap().doc, o.id);
+                assert_eq!(page, o.page, "rtl {rtl} {ops:?}: left its page");
+                // Across the spine edge of the page's side now: a right page's left edge.
+                let spine = if side == PageSide::Right { [-40.0, 200.0] } else { [w - 200.0, w + 40.0] };
+                assert_eq!([x0.round(), x1.round()], spine, "rtl {rtl} {ops:?}: {side:?} page");
+            }
+        }
+    }
+}
+
+/// A lone page that gains a page beside it without changing side keeps its pasteboard art: art
+/// past the edge the new page comes against goes past the page's other edge, so deleting the
+/// new page leaves it in place.
+#[test]
+fn a_lone_page_that_gains_a_neighbour_keeps_its_pasteboard_art() {
+    for rtl in [false, true] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"pages": 4})).unwrap();
+        if rtl {
+            run(&mut s, "layout.documentSetup", json!({"binding": "rightToLeft"}));
+        }
+        let w = s.doc().unwrap().doc.settings.page_width;
+        // [1] [2 3] [4]: the art's centre is on the pasteboard past page 4's spine edge, where
+        // page 5 will stand.
+        let side = s.doc().unwrap().doc.page(3).unwrap().side;
+        let x = if side == PageSide::Left { [w - 100.0, w + 300.0] } else { [-300.0, 100.0] };
+        let o = add(&mut s, 3, [x[0], 100.0, x[1], 200.0], Kind::Art, true);
+        let r = s.execute("layout.pages.insert", &json!({"sideChange": "outerEdge"})).unwrap();
+        assert!(r.get("changedPage").is_none(), "{r}");
+        let (page, now, _, x0, x1, mirrored) = place(&s.doc().unwrap().doc, o.id);
+        assert_eq!((page, now), (o.page, side), "rtl {rtl}");
+        // Past the page's outer edge now, mirrored.
+        let outer = if side == PageSide::Left { [-300.0, 100.0] } else { [w - 100.0, w + 300.0] };
+        assert_eq!(([x0.round(), x1.round()], mirrored), (outer, true), "rtl {rtl}");
+        run(&mut s, "layout.pages.delete", json!({"pages": [4], "sideChange": "outerEdge"}));
+        assert_eq!(place(&s.doc().unwrap().doc, o.id).0, o.page, "rtl {rtl}: deleted with page 5");
+    }
+}
+
+/// A page moved between two pages of a spread that doesn't shuffle has no free edge: its
+/// pasteboard objects cannot stay with it, and the command lists them.
+#[test]
+fn objects_that_cannot_stay_with_their_page_are_reported() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"pages": 5})).unwrap();
+    // [1] [2 3 5] [4]: spread 1 doesn't shuffle.
+    s.edit(|d, _| {
+        d.page_to_spread(4, 1)?;
+        Ok(())
+    })
+    .unwrap();
+    let w = s.doc().unwrap().doc.settings.page_width;
+    let on_page = add(&mut s, 0, [100.0, 100.0, 200.0, 200.0], Kind::Art, false);
+    let off = add(&mut s, 0, [w + 40.0, 100.0, w + 90.0, 200.0], Kind::Art, true);
+    let r = s.execute("layout.pages.move", &json!({"from": 0, "to": 1, "sideChange": "outerEdge"})).unwrap();
+    assert_eq!(r, json!({"changedPage": [off.id.0]}));
+    assert_eq!(place(&s.doc().unwrap().doc, on_page.id).0, on_page.page);
+    assert_ne!(place(&s.doc().unwrap().doc, off.id).0, off.page);
+    // keepOffset never reports.
+    s.execute("edit.undo", &json!({})).unwrap();
+    let r = s.execute("layout.pages.move", &json!({"from": 0, "to": 1})).unwrap();
+    assert_eq!(r, Value::Null);
+}
+
+/// A small fixed-seed random number generator (a linear congruential one).
+struct Rng(u64);
+
+impl Rng {
+    fn n(&mut self, k: u64) -> u64 {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (self.0 >> 33) % k.max(1)
+    }
+}
+
+/// The page each object belongs to, by id.
+fn owners(s: &Session) -> std::collections::BTreeMap<ItemId, PageId> {
+    let d = &s.doc().unwrap().doc;
+    d.spreads.iter().flat_map(|sp| sp.items.iter().map(|it| (it.id, place(d, it.id).0))).collect()
+}
+
+/// Random sessions of page commands with `sideChange: "outerEdge"` on documents with objects
+/// past every kind of edge, some locked, some with a spread that doesn't shuffle: no object
+/// changes page unless the command lists it in `changedPage` (only a page moved into such a
+/// spread), the document stays sound, and undo and redo are exact.
+#[test]
+fn random_page_sessions_keep_every_object_with_its_page() {
+    let mut faults = vec![];
+    let mut reported = 0;
+    for seed in 0..400u64 {
+        let mut r = Rng(seed * 7919 + 13);
+        let mut s = Session::new();
+        let pages = 1 + r.n(9);
+        s.execute("file.new", &json!({"pages": pages})).unwrap();
+        if r.n(2) == 1 {
+            run(&mut s, "layout.documentSetup", json!({"binding": "rightToLeft"}));
+        }
+        if r.n(3) == 0 && pages >= 4 {
+            let sp = r.n(2) as usize + 1;
+            let three = r.n(2) == 1;
+            let shuffle = r.n(3) == 0;
+            s.edit(|d, _| {
+                if three && d.spreads.len() > sp + 1 {
+                    let last = d.page_count() - 1;
+                    d.page_to_spread(last, sp)?;
+                }
+                if let Some(x) = d.spreads.get_mut(sp) {
+                    Arc::make_mut(x).allow_shuffle = three && shuffle;
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+        let w = s.doc().unwrap().doc.settings.page_width;
+        let n = s.doc().unwrap().doc.page_count();
+        for _ in 0..7 {
+            let abs = r.n(n as u64) as usize;
+            let x = match r.n(7) {
+                0 => [-300.0, 100.0],
+                1 => [-60.0, 200.0],
+                2 => [w - 100.0, w + 300.0],
+                3 => [w - 200.0, w + 40.0],
+                4 => [-20.0, w + 20.0],
+                5 => [-200.0, -50.0],
+                _ => [w + 30.0, w + 120.0],
+            };
+            let kind = [Kind::Art, Kind::Picture, Kind::Text, Kind::ArtGroup, Kind::PictureGroup][r.n(5) as usize];
+            let y = 50.0 + r.n(600) as f64;
+            add(&mut s, abs, [x[0], y, x[1], y + 40.0], kind, true);
+        }
+        if r.n(4) == 0 {
+            s.edit(|d, _| {
+                for sp in &mut d.spreads {
+                    for it in &mut Arc::make_mut(sp).items {
+                        if it.id.0 % 3 == 0 {
+                            Arc::make_mut(it).locked = true;
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+        let start = serde_json::to_value(&s.doc().unwrap().doc).unwrap();
+        let mut states = vec![];
+        for step in 0..14 {
+            let n = s.doc().unwrap().doc.page_count() as u64;
+            let (c, mut p) = match r.n(8) {
+                0 | 1 => ("layout.pages.insert", json!({"after": r.n(n + 1), "count": 1 + r.n(3)})),
+                2 | 3 => {
+                    let mut v = vec![r.n(n)];
+                    if r.n(2) == 1 {
+                        v.push(r.n(n));
+                    }
+                    ("layout.pages.delete", json!({"pages": v}))
+                }
+                4 | 5 => ("layout.pages.move", json!({"from": r.n(n + 1), "to": r.n(n + 1)})),
+                6 => ("layout.section", json!({"page": 1 + r.n(n), "startNumber": 1 + r.n(4)})),
+                _ if r.n(2) == 0 => ("layout.documentSetup", json!({"startPage": 1 + r.n(3)})),
+                _ => ("layout.documentSetup", json!({"binding": if r.n(2) == 0 { "rightToLeft" } else { "leftToRight" }})),
+            };
+            p["sideChange"] = json!("outerEdge");
+            let before = owners(&s);
+            let Ok(res) = s.execute(c, &p) else { continue };
+            if let Err(e) = s.doc().unwrap().doc.check() {
+                faults.push(format!("seed {seed} step {step} {c} {p}: unsound {e}"));
+            }
+            let listed: Vec<u64> =
+                res.get("changedPage").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
+            reported += listed.len();
+            let now = owners(&s);
+            let moved: Vec<u64> = before.iter().filter(|(id, pg)| now.get(id).is_some_and(|x| x != *pg)).map(|(id, _)| id.0).collect();
+            if moved != listed {
+                faults.push(format!("seed {seed} step {step} {c} {p}: changed page {moved:?}, listed {listed:?}"));
+            }
+            if !listed.is_empty() && c != "layout.pages.move" {
+                faults.push(format!("seed {seed} step {step} {c} {p}: {c} listed {listed:?}"));
+            }
+            states.push(serde_json::to_value(&s.doc().unwrap().doc).unwrap());
+        }
+        let strip = |mut v: Value| {
+            v["nextId"] = json!(0);
+            v
+        };
+        for _ in 0..states.len() {
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        if strip(serde_json::to_value(&s.doc().unwrap().doc).unwrap()) != strip(start) {
+            faults.push(format!("seed {seed}: undo not exact"));
+        }
+        for (k, want) in states.into_iter().enumerate() {
+            s.execute("edit.redo", &json!({})).unwrap();
+            if strip(serde_json::to_value(&s.doc().unwrap().doc).unwrap()) != strip(want) {
+                faults.push(format!("seed {seed}: redo {k} differs"));
+                break;
+            }
+        }
+    }
+    assert!(faults.is_empty(), "{} faults:\n{}", faults.len(), faults.join("\n"));
+    // The seeds reach the case that cannot keep its objects (a page moved between two pages of a
+    // spread that doesn't shuffle): listed, not silent.
+    assert!(reported > 0, "no seed moved a page into a spread that doesn't shuffle");
+}
