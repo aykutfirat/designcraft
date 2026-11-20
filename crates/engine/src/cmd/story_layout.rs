@@ -16,7 +16,7 @@ const MAX_RANGES: usize = 10_000;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![cmd!(query "story.layout", "Story Layout", [], None,
-        "{story? | frame?, lines?: true, cells?: true, ranges?: [[start, end] story bytes]} → {story, length, overset: byte|null, frames: [{id, page}], lines: [{frame, page, column, para, range: [start, end], baseline, rect, slot, hyphenated, brokenWord, keepViolation, table?}], tables: [{table, sourceId?, anchor, frame, page, rect, first, last, cells?: [{row, column, page, rect, repeated?}]}], keepViolations: [{para, reason}], ranges: [{range, rects: [{frame, page, rect}]}]}; page is the 0-based document page, positions are points from that page's top-left corner, rect is a line's ink extent (start to end of its text, ascent to descent), slot the room it was set in (column or wrap segment), table the id of the table a glyph-less table line holds. A table entry is the part of the table one frame column shows (a table split over frames or pages has one per part), sourceId the table's Self in the IDML it was imported from; its cells are the ones that part prints, each once by its top-left grid position (a merged cell's rect covers its span), repeated when it is a header or footer row printed again in a continued part",
+        "{story? | frame?, lines?: true, cells?: false, ranges?: [[start, end] story bytes]} → {story, length, overset: byte|null, frames: [{id, page}], lines: [{frame, page, column, para, range: [start, end], baseline, rect, slot, hyphenated, brokenWord, keepViolation, table?}], tables: [{table, sourceId?, anchor, frame, page, rect, first, last, cells?: [{row, column, page, rect, repeated?}]}], keepViolations: [{para, reason}], ranges: [{range, rects: [{frame, page, rect}]}]}; page is the 0-based document page, positions are points from that page's top-left corner, rect is a line's ink extent (start to end of its text, ascent to descent), slot the room it was set in (column or wrap segment), table the id of the table a glyph-less table line holds. A table entry is the part of the table one frame column shows (a table split over frames or pages has one per part), sourceId the table's Self in the IDML it was imported from; its cells are the ones that part prints, each once by its top-left grid position (a merged cell's rect covers its span), repeated when it is a header or footer row printed again in a continued part; cells are given only when asked for (`cells: true`)",
         has_doc, run)]
 }
 
@@ -172,7 +172,7 @@ fn ranges_param(p: &Value) -> Result<Vec<(usize, usize)>> {
 fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let sid = super::text::story_of(s, p).ok_or_else(|| bad("story.layout", "no story: give `story` or `frame`"))?;
     let lines = p.get("lines").and_then(Value::as_bool).unwrap_or(true);
-    let cells = p.get("cells").and_then(Value::as_bool).unwrap_or(true);
+    let cells = p.get("cells").and_then(Value::as_bool).unwrap_or(false);
     let ranges = ranges_param(p)?;
     let st = s.doc()?;
     if st.doc.story(sid).is_none() {
@@ -299,7 +299,7 @@ mod tests {
         let tid = s.execute("table.insert", &json!({"rows": 10, "cols": 3, "headerRows": 1})).unwrap()["table"].clone();
         s.execute("table.setRowHeight", &json!({"story": story, "table": tid, "rows": [0, 10], "height": 40, "mode": "exactly"})).unwrap();
 
-        let out = layout(&mut s, json!({"story": story, "lines": false}));
+        let out = layout(&mut s, json!({"story": story, "lines": false, "cells": true}));
         let parts = out["tables"].as_array().unwrap();
         assert_eq!(parts.len(), 2, "{parts:?}");
         assert_eq!((parts[0]["page"].clone(), parts[1]["page"].clone()), (json!(0), json!(1)));
@@ -330,9 +330,11 @@ mod tests {
         // Page space: the second part sits in frame B, measured from page 2's corner.
         let second = rect(&parts[1]["cells"][0]["rect"]);
         assert!((second[0] - 100.0).abs() < 1.0 && (second[1] - 50.0).abs() < 8.0, "{second:?}");
-        // cells: false leaves them out.
-        let out = layout(&mut s, json!({"story": story, "lines": false, "cells": false}));
-        assert!(out["tables"][0].get("cells").is_none());
+        // Cells come only when asked for, so a caller that doesn't ask gets the answer it got before.
+        for p in [json!({"story": story, "lines": false}), json!({"story": story, "lines": false, "cells": false})] {
+            let out = layout(&mut s, p);
+            assert!(out["tables"].as_array().unwrap().iter().all(|t| t.get("cells").is_none()), "{out}");
+        }
     }
 
     /// A table opened from IDML reports the `Self` it was imported with in story.layout, table.get
@@ -352,7 +354,7 @@ mod tests {
         let src = table["sourceId"].as_str().expect("an imported table's Self").to_string();
         assert!(!src.is_empty());
         assert_eq!((table["rows"].clone(), table["columns"].clone()), (json!(2), json!(2)));
-        let out = layout(&mut s, json!({"story": story["id"], "lines": false}));
+        let out = layout(&mut s, json!({"story": story["id"], "lines": false, "cells": true}));
         assert_eq!(out["tables"][0]["sourceId"], json!(src));
         assert_eq!(out["tables"][0]["table"], table["id"]);
         assert_eq!(out["tables"][0]["cells"].as_array().unwrap().len(), 4);
