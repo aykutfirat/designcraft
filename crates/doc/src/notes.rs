@@ -265,12 +265,13 @@ impl crate::Document {
         o.start_at + before as u32
     }
 
-    /// Absolute page an item sits on (its center), None on parent pages / pasteboard-only spreads.
+    /// Absolute page an item sits on (its center in spread space, through its groups), None on
+    /// parent pages / pasteboard-only spreads.
     pub fn page_of_item(&self, id: crate::ItemId) -> Option<usize> {
         let loc = self.find(id)?;
         let crate::SpreadRef::Doc(si) = loc.spread else { return None };
         let sp = self.spread(loc.spread)?;
-        let c = self.item(id)?.bounds().center();
+        let c = self.spread_bounds(&loc)?.center();
         Some(self.first_page_of_spread(si) + sp.page_at_x(c.x).unwrap_or(0))
     }
 }

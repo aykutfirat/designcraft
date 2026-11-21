@@ -185,9 +185,10 @@ pub fn collect(d: &Document, entries: &[TocEntry], skip: Option<StoryId>) -> Vec
             }
             let Some(loc) = d.find(ft.frame) else { continue };
             let SpreadRef::Doc(si) = loc.spread else { continue };
-            let Some(item) = d.item(ft.frame) else { continue };
-            let b = item.bounds();
-            let in_spread = d.spreads[si].page_at_x(b.center().x).unwrap_or(0);
+            // Spread space: a heading in a group sits where the group puts it.
+            let Some(b) = d.spread_bounds(&loc) else { continue };
+            let Some(sp) = d.spreads.get(si) else { continue };
+            let in_spread = sp.page_at_x(b.center().x).unwrap_or(0);
             let abs = d.first_page_of_spread(si) + in_spread;
             out.push(Found {
                 level: e.level,
@@ -645,5 +646,63 @@ mod tests {
             o.entry("page").or_insert(json!(page));
         }
         p
+    }
+}
+
+/// Each reading of "the page an item is on" goes through the groups the item sits in: a frame in a
+/// group moved across the spine was found on the page it came from (a contents entry, a page
+/// number marker, a cross-reference's page and an endnote's page one page early).
+#[cfg(test)]
+mod grouped_page_tests {
+    use designcraft_doc::{ItemId, StoryId};
+    use serde_json::json;
+
+    use crate::Session;
+
+    /// A 3-page facing document (spread 1 = pages 2 and 3) with a text frame grouped on page 2,
+    /// the group then moved onto page 3. Returns the frame and its story.
+    fn grouped_frame_moved_right() -> (Session, ItemId, StoryId) {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"facingPages": true, "pages": 3, "width": 612, "height": 792})).unwrap();
+        let r = s.execute("frame.create", &json!({"spread": 1, "rect": [72, 72, 300, 120], "content": "text", "text": "Grouped Heading"})).unwrap();
+        let (a, story) = (r["id"].as_u64().unwrap(), r["story"].as_u64().unwrap());
+        let b = s.execute("frame.create", &json!({"spread": 1, "rect": [72, 300, 120, 350]})).unwrap()["id"].as_u64().unwrap();
+        let g = s.execute("object.group", &json!({"ids": [a, b]})).unwrap()["id"].as_u64().unwrap();
+        s.execute("transform.move", &json!({"dx": 612, "dy": 0, "ids": [g]})).unwrap();
+        (s, ItemId(a), StoryId(story))
+    }
+
+    #[test]
+    fn contents_entry_of_a_grouped_heading_names_the_page_the_group_puts_it_on() {
+        let (mut s, ..) = grouped_frame_moved_right();
+        let r = s.execute("toc.entries", &json!({"styles": [designcraft_doc::story::BASIC_PARAGRAPH]})).unwrap();
+        let e = r.as_array().unwrap().iter().find(|e| e["text"] == "Grouped Heading").unwrap();
+        assert_eq!(e["page"], "3", "{r}");
+    }
+
+    #[test]
+    fn page_of_a_grouped_item_is_the_page_the_group_puts_it_on() {
+        let (s, a, _) = grouped_frame_moved_right();
+        assert_eq!(s.doc().unwrap().doc.page_of_item(a), Some(2));
+    }
+
+    #[test]
+    fn frame_spec_of_a_grouped_frame_names_its_page_and_side() {
+        let (s, _, sid) = grouped_frame_moved_right();
+        let d = &s.doc().unwrap().doc;
+        let specs = designcraft_compose::frame_specs(d, sid);
+        let f = specs.first().unwrap();
+        assert_eq!((f.page_name.as_deref(), f.page, f.left_page), (Some("3"), Some(2), false));
+        // The page rectangle (custom anchored positions) is that of page 3 in the frame's space.
+        let (page, _) = f.page_rect.unwrap();
+        assert!(page.x0.abs() < 200.0, "page 3 starts near the frame, not one page to its left: {page:?}");
+    }
+
+    #[test]
+    fn page_of_text_in_a_grouped_frame_is_the_page_the_group_puts_it_on() {
+        let (s, _, sid) = grouped_frame_moved_right();
+        let d = &s.doc().unwrap().doc;
+        let cs = designcraft_compose::compose_story(d, sid, &designcraft_compose::ComposeOptions::default());
+        assert_eq!(designcraft_compose::vars::page_of(d, &cs, 0), Some(2));
     }
 }

@@ -205,7 +205,7 @@ impl Document {
         if let Some(sp) = self.spread(loc.spread) {
             let mut items = &sp.items;
             for &i in &loc.path[..loc.path.len().saturating_sub(1)] {
-                let it = &items[i];
+                let Some(it) = items.get(i) else { break };
                 xf *= it.xf;
                 items = match &it.content {
                     Content::Group { items } => items,
@@ -214,6 +214,13 @@ impl Document {
             }
         }
         xf
+    }
+
+    /// Bounds of the item at `loc` in its spread's space: its own transform and those of the groups
+    /// it sits in. The page an item is on is read from these (`Item::bounds` alone leaves out the
+    /// groups, so a heading in a group moved across the spine was found on the page it came from).
+    pub fn spread_bounds(&self, loc: &ItemLoc) -> Option<Rect> {
+        Some(self.parent_xf(loc).transform_rect_bbox(self.item_at(loc)?.bounds()))
     }
 
     /// Insert an item into a spread at `index` (None = front).

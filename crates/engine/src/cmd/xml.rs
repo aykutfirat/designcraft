@@ -26,7 +26,8 @@ fn tagged(d: &Document) -> Vec<ItemId> {
         for top in &sp.items {
             top.walk(&mut |it: &Item| {
                 if !it.xml_tag.is_empty() {
-                    let b = it.bounds();
+                    // Spread space: a nested item sits where its groups put it.
+                    let b = d.find(it.id).and_then(|l| d.spread_bounds(&l)).unwrap_or_else(|| it.bounds());
                     let page = first + sp.page_at_x(b.center().x).unwrap_or(0);
                     keyed.push(((page, (b.y0 * 10.0) as i64, (b.x0 * 10.0) as i64), it.id));
                 }
@@ -450,6 +451,26 @@ mod tests {
     use serde_json::json;
 
     use crate::Session;
+
+    /// A tagged frame in a group moved onto the right-hand page was read on the left one: it came
+    /// before a frame lower down that page in the structure and the exported XML.
+    #[test]
+    fn grouped_tagged_frame_is_ordered_by_the_page_the_group_puts_it_on() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"facingPages": true, "pages": 3, "width": 612, "height": 792})).unwrap();
+        let mk = |s: &mut Session, rect: serde_json::Value, text: &str| {
+            s.execute("frame.create", &json!({"spread": 1, "rect": rect, "content": "text", "text": text})).unwrap()["id"].as_u64().unwrap()
+        };
+        let a = mk(&mut s, json!([72, 72, 300, 120]), "moved");
+        let b = mk(&mut s, json!([72, 300, 120, 350]), "partner");
+        let c = mk(&mut s, json!([72, 500, 300, 560]), "stays");
+        let g = s.execute("object.group", &json!({"ids": [a, b]})).unwrap()["id"].as_u64().unwrap();
+        s.execute("transform.move", &json!({"dx": 612, "dy": 0, "ids": [g]})).unwrap();
+        s.execute("xml.tag", &json!({"tag": "para", "ids": [a, c]})).unwrap();
+        let r = s.execute("xml.structure", &json!({})).unwrap();
+        let order: Vec<&str> = r["elements"].as_array().unwrap().iter().filter_map(|e| e["text"].as_str()).collect();
+        assert_eq!(order, ["stays", "moved"], "{r}");
+    }
 
     #[test]
     fn dtd_loads_tags_and_validates_the_structure() {
