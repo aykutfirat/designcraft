@@ -3005,8 +3005,8 @@ fn first_baseline_offset(f: &FrameSpec, lead: f64, asc: f64, tops: Tops) -> f64 
     off.max(f.opts.first_baseline_min)
 }
 
-/// A line's tallest typographic ascender, cap height, x height and em box top above its baseline:
-/// the first baseline offsets.
+/// A line's tallest typographic ascender, `X` top ([`Glyph::cap_top`]), x height and em box top above
+/// its baseline: the first baseline offsets.
 #[derive(Clone, Copy, Default)]
 struct Tops {
     typo_ascent: f64,
@@ -3093,7 +3093,7 @@ fn line_metrics(
     if src.is_empty() {
         let face = face();
         let k = base_size / face.upem;
-        let tops = Tops { typo_ascent: face.typo_ascent * k, cap: face.cap_height * k, xh: face.x_height * k, em: em_box_top(&face, base_size) };
+        let tops = Tops { typo_ascent: face.typo_ascent * k, cap: face.cap_top * k, xh: face.x_height * k, em: em_box_top(&face, base_size) };
         return (face.ascent * k, tops, face.descent * k, base_leading);
     }
     let mut asc: f64 = 0.0;
@@ -3117,7 +3117,7 @@ fn line_metrics(
             tops.typo_ascent = tops.typo_ascent.max(g.typo_ascent + raised);
             tops.em = tops.em.max(em_box_top(&g.face, g.size) + raised);
         }
-        tops.cap = tops.cap.max(g.cap + raised);
+        tops.cap = tops.cap.max(g.cap_top + raised);
         tops.xh = tops.xh.max(g.xh + raised);
         desc = desc.max(g.descent - shift.min(0.0));
         lead = lead.max(g.leading);
@@ -4001,6 +4001,7 @@ fn split_drop_cap(
         g.typo_ascent *= k;
         g.descent *= k;
         g.cap *= k;
+        g.cap_top *= k;
         g.xh *= k;
         g.size *= k;
         g.space *= k;

@@ -113,9 +113,13 @@ pub struct FontFace {
     /// Descender in font units (positive = down).
     pub descent: f64,
     /// Cap height and x height in font units (without plausible OS/2 values, the cap height is the
-    /// top of the H, and either is estimated from the ascent): the Cap Height and x Height first
-    /// baseline offsets.
+    /// top of the H, and either is estimated from the ascent). The cap height sizes drop caps; the x
+    /// height is the x Height first baseline offset.
     pub cap_height: f64,
+    /// The Cap Height first baseline offset in font units: the top of the `X` outline, as InDesign
+    /// places it even where the OS/2 cap height says otherwise; [`FontFace::cap_height`] for a font
+    /// with no `X` or a symbol charmap (whose `X` is a pictogram).
+    pub cap_top: f64,
     pub x_height: f64,
     pub shaper: harfrust::ShaperData,
     /// Variable fonts: the named instance's axis settings (user units; empty = default instance),
@@ -969,6 +973,13 @@ fn make_face(bytes: FontBytes, source: FontSource, index: u32, family: String, s
     let family_aliases = aliases(&f, &[StringId::TYPOGRAPHIC_FAMILY_NAME, StringId::FAMILY_NAME]);
     let legacy_names = legacy_names(&f);
     let style_aliases = style_aliases(&f, &legacy_names);
+    // Fonts with an OS/2 table older than version 2 don't declare these: measure them from
+    // flat-topped letters before falling back to a share of the ascent, which can be far off
+    // (drop caps are sized from the cap height).
+    let cap_height = plausible(m.cap_height.map(f64::from), upem)
+        .or_else(|| measured_top(&f, (&location).into(), &['H', 'I', 'E', 'T'], upem))
+        .unwrap_or(m.ascent as f64 * 0.72);
+    let cap_top = if f.charmap().is_symbol() { None } else { measured_top(&f, (&location).into(), &['X'], upem) }.unwrap_or(cap_height);
     Some(FontFace {
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         family,
@@ -980,12 +991,8 @@ fn make_face(bytes: FontBytes, source: FontSource, index: u32, family: String, s
         ascent: m.ascent as f64,
         typo_ascent: typo_ascent(&f, &location, upem).unwrap_or(m.ascent as f64),
         descent: -(m.descent as f64),
-        // Fonts with an OS/2 table older than version 2 don't declare these: measure them from
-        // flat-topped letters before falling back to a share of the ascent, which can be far off
-        // (drop caps are sized from the cap height).
-        cap_height: plausible(m.cap_height.map(f64::from), upem)
-            .or_else(|| measured_top(&f, (&location).into(), &['H', 'I', 'E', 'T'], upem))
-            .unwrap_or(m.ascent as f64 * 0.72),
+        cap_height,
+        cap_top,
         x_height: plausible(m.x_height.map(f64::from), upem)
             .or_else(|| measured_top(&f, (&location).into(), &['x', 'z', 'v'], upem))
             .unwrap_or(m.ascent as f64 * 0.5),

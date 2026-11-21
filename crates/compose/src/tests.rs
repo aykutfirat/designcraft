@@ -3134,12 +3134,12 @@ const TYPO_ASCENDER: usize = 68;
 const TYPO_DESCENDER: usize = 70;
 const CODE_PAGES_HIGH: usize = 78;
 const X_HEIGHT: usize = 86;
-const CAP_HEIGHT: usize = 88;
+pub(crate) const CAP_HEIGHT: usize = 88;
 
 /// Source Sans 3 Regular (1000 units per em; OS/2 typo ascender = hhea ascender = 1000, cap height
 /// 660, x height 486) renamed to `family` (13 characters, the length of "Source Sans 3"), with the
 /// OS/2 fields at the given offsets set, or without an OS/2 table for `None`.
-fn test_font(family: &str, os2_fields: Option<&[(usize, i16)]>) -> Vec<u8> {
+pub(crate) fn test_font(family: &str, os2_fields: Option<&[(usize, i16)]>) -> Vec<u8> {
     let mut b = designcraft_fonts::bundled()[0].to_vec();
     assert_eq!(family.len(), "Source Sans 3".len());
     let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
@@ -3213,8 +3213,8 @@ fn ascent_first_baseline_uses_the_typographic_ascender() {
     // The minimum offset still wins when it is larger.
     assert!(close(at(FirstBaseline::Ascent, 18.0), top + 18.0));
     assert!(close(at(FirstBaseline::Ascent, 10.0), top + 14.0));
-    // The other kinds don't use it.
-    assert!(close(at(FirstBaseline::CapHeight, 0.0), top + 0.660 * 20.0));
+    // The other kinds don't use it (Cap Height: the X's 0.656 em, not OS/2's 0.660).
+    assert!(close(at(FirstBaseline::CapHeight, 0.0), top + 0.656 * 20.0));
     assert!(close(at(FirstBaseline::XHeight, 0.0), top + 0.486 * 20.0));
     assert!(close(at(FirstBaseline::Leading, 0.0), top + 24.0));
     assert!(close(at(FirstBaseline::Fixed, 0.0), top));
@@ -3507,11 +3507,12 @@ fn cap_height_and_x_height_first_baselines_use_the_fonts_cap_and_x_heights() {
         })
     };
     let close = |a: f64, b: f64| (a - b).abs() < 0.01;
-    // Cap height 0.5 em and x height 0.3 em of 20 pt, not 0.72 / 0.5 of the 1 em ascent.
-    assert!(close(at(FirstBaseline::CapHeight, 0.0), top + 10.0), "{}", at(FirstBaseline::CapHeight, 0.0));
+    // The X's 0.656 em (not the declared cap height, 0.5 em) and the x height 0.3 em of 20 pt, not
+    // 0.72 / 0.5 of the 1 em ascent.
+    assert!(close(at(FirstBaseline::CapHeight, 0.0), top + 13.12), "{}", at(FirstBaseline::CapHeight, 0.0));
     assert!(close(at(FirstBaseline::XHeight, 0.0), top + 6.0), "{}", at(FirstBaseline::XHeight, 0.0));
     // The minimum offset still wins when it is larger.
-    assert!(close(at(FirstBaseline::CapHeight, 12.0), top + 12.0));
+    assert!(close(at(FirstBaseline::CapHeight, 14.0), top + 14.0));
     assert!(close(at(FirstBaseline::XHeight, 5.0), top + 6.0));
     // Vertical scale counts, as for the ascent; a raised baseline only moves the drawn glyphs.
     let (mut d, sid, fid) = doc_with("Hxg Hxg", Rect::new(36.0, 36.0, 300.0, 300.0), ParaAttrs::default());
@@ -3526,7 +3527,7 @@ fn cap_height_and_x_height_first_baselines_use_the_fonts_cap_and_x_heights() {
     tf.options.inset = [4.0, 0.0, 0.0, 0.0];
     tf.options.first_baseline = FirstBaseline::CapHeight;
     let first = |d: &Document| compose_story(d, sid, &ComposeOptions::default()).frames[0].lines[0].baseline;
-    assert!(close(first(&d), top + 15.0), "{}", first(&d));
+    assert!(close(first(&d), top + 19.68), "{}", first(&d));
     d.item_mut(fid).unwrap().text_frame_mut().unwrap().options.first_baseline = FirstBaseline::XHeight;
     assert!(close(first(&d), top + 9.0), "{}", first(&d));
 }
@@ -3541,8 +3542,8 @@ fn a_baseline_shift_does_not_push_the_first_line_out_of_a_fitted_frame() {
     let db = designcraft_fonts::FontDb::global();
     db.add_font(test_font("CapXHeight 01", Some(&[(CAP_HEIGHT, 500), (X_HEIGHT, 300)])));
     db.add_font(typo_test_font("TypoAscent 07", Some(700)));
-    // 20 pt: cap height 10 pt, typographic ascender 14 pt; frames 0.005 pt taller than that.
-    for (family, kind, offset) in [("CapXHeight 01", FirstBaseline::CapHeight, 10.0), ("TypoAscent 07", FirstBaseline::Ascent, 14.0)] {
+    // 20 pt: X top 13.12 pt, typographic ascender 14 pt; frames 0.005 pt taller than that.
+    for (family, kind, offset) in [("CapXHeight 01", FirstBaseline::CapHeight, 13.12), ("TypoAscent 07", FirstBaseline::Ascent, 14.0)] {
         let (mut d, sid, fid) = doc_with("Title", Rect::new(36.0, 36.0, 300.0, 36.0 + offset + 0.005), ParaAttrs::default());
         d.story_mut(sid).unwrap().format_chars(0..5, |f| {
             f.over.font_family = Some(family.into());
@@ -3560,6 +3561,89 @@ fn a_baseline_shift_does_not_push_the_first_line_out_of_a_fitted_frame() {
         assert_eq!(line.glyphs.len(), 5, "{family}");
         assert!(line.glyphs.iter().all(|g| (g.y + 3.0).abs() < 0.01), "{family}: the glyphs are drawn 3 pt up");
     }
+}
+
+/// [`test_font`] with its Windows Unicode cmap subtables relabelled as a symbol mapping (platform 3,
+/// encoding 0), as symbol fonts such as Wingdings declare theirs.
+fn symbol_test_font(family: &str, os2_fields: Option<&[(usize, i16)]>) -> Vec<u8> {
+    let mut b = test_font(family, os2_fields);
+    let tables = u16::from_be_bytes([b[4], b[5]]) as usize;
+    let rec = (0..tables).map(|t| 12 + 16 * t).find(|&r| &b[r..r + 4] == b"cmap").unwrap();
+    let cmap = u32::from_be_bytes(b[rec + 8..rec + 12].try_into().unwrap()) as usize;
+    let n = u16::from_be_bytes([b[cmap + 2], b[cmap + 3]]) as usize;
+    let mut relabelled = 0;
+    for r in (0..n).map(|i| cmap + 4 + 8 * i) {
+        if b[r..r + 4] == [0, 3, 0, 1] {
+            b[r + 2..r + 4].copy_from_slice(&[0, 0]);
+            relabelled += 1;
+        }
+    }
+    assert_eq!(relabelled, 1, "the test font has one Windows BMP subtable");
+    b
+}
+
+/// InDesign sets a Cap Height first baseline at the top of the font's X, not at its OS/2 cap
+/// height, both where the X is lower (a marker face declaring 0.740 em with an X of 0.714) and where
+/// it is higher (0.700 declared, 0.712 drawn). Source Sans 3's X is 0.656 em tall.
+#[test]
+fn cap_height_first_baseline_is_the_top_of_the_x_not_the_os2_cap_height() {
+    use designcraft_doc::FirstBaseline;
+    let db = designcraft_fonts::FontDb::global();
+    let close = |a: f64, b: f64| (a - b).abs() < 0.01;
+    for (family, cap) in [("CapTopHigh 01", 740), ("CapTopLow 001", 500)] {
+        db.add_font(test_font(family, Some(&[(CAP_HEIGHT, cap)])));
+        let face = db.face(family, "Regular");
+        assert_eq!(face.family, family);
+        assert_eq!((face.cap_height, face.cap_top), (f64::from(cap), 656.0), "{family}: drop caps keep the declared cap height");
+        // 20 pt below a 4 pt inset: 0.656 em, whatever the OS/2 table says; Ascent is untouched.
+        let at = first_baseline_in(family, |o| o.first_baseline = FirstBaseline::CapHeight);
+        assert!(close(at, 40.0 + 13.12), "{family}: {at}");
+        let asc = first_baseline_in(family, |o| o.first_baseline = FirstBaseline::Ascent);
+        assert!(close(asc, 40.0 + 20.0), "{family}: {asc}");
+    }
+    // A frame fitted to its last baseline by that rule (InDesign's frame bottoms sit on it) keeps
+    // the line: with the declared 0.740 em it would be pushed out.
+    let (mut d, sid, fid) = doc_with("Title", Rect::new(36.0, 36.0, 300.0, 36.0 + 13.12 + 0.004), ParaAttrs::default());
+    d.story_mut(sid).unwrap().format_chars(0..5, |f| {
+        f.over.font_family = Some("CapTopHigh 01".into());
+        f.over.font_style = Some("Regular".into());
+        f.over.size = Some(20.0);
+    });
+    let tf = d.item_mut(fid).unwrap().text_frame_mut().unwrap();
+    tf.options.inset = [0.0; 4];
+    tf.options.first_baseline = FirstBaseline::CapHeight;
+    let cs = compose_story(&d, sid, &ComposeOptions::default());
+    assert!(!cs.is_overset(), "the line fits a frame as tall as its X top");
+    assert!(close(cs.frames[0].lines[0].baseline, 36.0 + 13.12), "{}", cs.frames[0].lines[0].baseline);
+}
+
+/// A symbol font's X is a pictogram (Wingdings: a Maltese cross), so its Cap Height first baseline
+/// stays its cap height, for its own text and for a bullet drawn in it.
+#[test]
+fn a_symbol_font_keeps_its_cap_height_for_the_cap_height_first_baseline() {
+    use designcraft_doc::{CharAttrs, FirstBaseline, ListType};
+    let db = designcraft_fonts::FontDb::global();
+    db.add_font(symbol_test_font("CapTopSymb 01", Some(&[(CAP_HEIGHT, 500)])));
+    let face = db.face("CapTopSymb 01", "Regular");
+    assert_eq!(face.family, "CapTopSymb 01");
+    assert_eq!((face.cap_height, face.cap_top), (500.0, 500.0));
+    let at = first_baseline_in("CapTopSymb 01", |o| o.first_baseline = FirstBaseline::CapHeight);
+    assert!((at - (40.0 + 10.0)).abs() < 0.01, "{at}");
+    // A 40 pt bullet in the symbol font before 10 pt text: the bullet's 0.5 em cap height sets the
+    // first baseline (the text's X is 6.56 pt tall).
+    let para = ParaAttrs { list_type: Some(ListType::Bullets), bullet_font: Some("CapTopSymb 01".into()), ..Default::default() };
+    let (mut d, sid, fid) = doc_with("Hxg Hxg", Rect::new(36.0, 36.0, 300.0, 300.0), para);
+    let st = d.story_mut(sid).unwrap();
+    for p in &mut st.paras {
+        p.chars = CharAttrs { font_family: Some("Source Sans 3".into()), size: Some(40.0), ..Default::default() };
+    }
+    st.format_chars(0..7, |f| f.over.size = Some(10.0));
+    let tf = d.item_mut(fid).unwrap().text_frame_mut().unwrap();
+    tf.options.inset = [0.0; 4];
+    tf.options.first_baseline = FirstBaseline::CapHeight;
+    let l = &compose_story(&d, sid, &ComposeOptions::default()).frames[0].lines[0];
+    assert_eq!(l.glyphs[0].face.get().family, "CapTopSymb 01", "the bullet is drawn in the symbol font");
+    assert!((l.baseline - (36.0 + 20.0)).abs() < 0.01, "{}", l.baseline);
 }
 
 #[test]

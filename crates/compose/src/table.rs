@@ -889,6 +889,23 @@ mod height_tests {
         assert!((measure(&fixed, 92.0).text.frames[0].lines[0].baseline - 6.0).abs() < 1e-6);
     }
 
+    /// A Cap Height cell (every cell without a First Baseline setting, as InDesign imports them)
+    /// sets its first line at the top of the font's X, not at its OS/2 cap height, and its row is
+    /// sized from that.
+    #[test]
+    fn cap_height_cells_set_the_first_line_and_row_at_the_top_of_the_x() {
+        designcraft_fonts::FontDb::global().add_font(crate::tests::test_font("CellCapTop 01", Some(&[(crate::tests::CAP_HEIGHT, 740)])));
+        let mut cell = text_cell("Hd", 4.0);
+        cell.text.format_chars(0..2, |f| f.over.font_family = Some("CellCapTop 01".into()));
+        cell.first_baseline = designcraft_doc::FirstBaseline::CapHeight;
+        let line = measure(&cell, 92.0).text.frames[0].lines[0].clone();
+        // 11 pt: 0.656 em, not the declared 0.740 em (8.14 pt).
+        assert!((line.baseline - 7.216).abs() < 0.01, "{}", line.baseline);
+        let composed = compose_table(single_table(cell.clone()), 200.0);
+        let placed = composed.frames[0].tables[0].cell(0, 0).unwrap();
+        assert!((placed.rect.height() - (cell.insets[0] + 7.216 + cell.insets[2])).abs() < 0.01, "{}", placed.rect.height());
+    }
+
     #[test]
     fn cell_bottom_inset_contains_descenders_without_growing_every_row() {
         let cell = text_cell("gyp", 8.5);
