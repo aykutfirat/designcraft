@@ -4251,6 +4251,9 @@ fn hyphenation_points(
     out
 }
 
+/// The largest Paragraph Spacing Limit InDesign accepts (pt); a larger one is held to it.
+const MAX_VJ_SPACING_LIMIT: f64 = 8640.0;
+
 /// `spanned`: a paragraph spans the frame's columns, so the lines move together.
 fn vertical_justify(ft: &mut FrameText, f: &FrameSpec, spanned: bool) {
     if ft.lines.is_empty() || f.opts.vertical_justification == VerticalJustification::Top {
@@ -4291,9 +4294,32 @@ fn vertical_justify(ft: &mut FrameText, f: &FrameSpec, spanned: bool) {
                     .collect();
                 let n = rows.last().copied().unwrap_or(0);
                 if n > 0 {
-                    let per = space / n as f64;
+                    // Paragraph Spacing Limit: each gap between paragraphs first grows by up to the
+                    // limit, then the rest is spread over every line gap (limit 0: all of it).
+                    let limit = f.opts.vj_paragraph_spacing_limit;
+                    let limit = if limit.is_finite() { limit.clamp(0.0, MAX_VJ_SPACING_LIMIT) } else { 0.0 };
+                    // Whether a paragraph starts at each row: its first line's paragraph differs from
+                    // the line before it (a column that starts inside a paragraph has no gap at its top).
+                    let mut para_start = vec![false; n.saturating_add(1)];
+                    for (w, r) in idx.windows(2).zip(rows.windows(2)) {
+                        if let ([a, b], [ra, rb]) = (w, r)
+                            && ra != rb
+                            && let Some(s) = para_start.get_mut(*rb)
+                        {
+                            *s = ft.lines[*a].para != ft.lines[*b].para;
+                        }
+                    }
+                    let gaps = para_start.iter().filter(|&&s| s).count();
+                    let per_para = if gaps > 0 && limit > 0.0 { (space / gaps as f64).min(limit) } else { 0.0 };
+                    let per_line = (space - per_para * gaps as f64).max(0.0) / n as f64;
+                    let mut grown = Vec::with_capacity(para_start.len());
+                    let mut paras = 0usize;
+                    for (k, &s) in para_start.iter().enumerate() {
+                        paras += usize::from(s);
+                        grown.push(per_line * k as f64 + per_para * paras as f64);
+                    }
                     for (&i, &k) in idx.iter().zip(&rows) {
-                        ft.lines[i].baseline += per * k as f64;
+                        ft.lines[i].baseline += grown.get(k).copied().unwrap_or(0.0);
                     }
                 }
             }

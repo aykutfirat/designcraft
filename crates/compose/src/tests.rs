@@ -7279,6 +7279,85 @@ fn vertical_justification_aligns_the_last_baseline() {
     assert!((lines[0] - top).abs() < 1e-6 && (lines[2] - 100.0).abs() < 1e-6, "Justify: {lines:?}");
 }
 
+/// Justify with a Paragraph Spacing Limit, as InDesign documents it: each gap between paragraphs
+/// first grows by up to the limit (on top of its space before and after); whatever room is left is
+/// spread evenly over every line gap. A limit of 0 spreads all of it over the line gaps. (The limit
+/// was read from IDML but ignored: every case spread like limit 0.)
+#[test]
+fn vertical_justify_grows_paragraph_gaps_up_to_the_spacing_limit() {
+    use designcraft_doc::VerticalJustification as V;
+    // Four paragraphs of 2, 1, 4 and 1 lines; 12/15 pt with 6 pt space before.
+    let text = "Aa\u{2028}Bb\nCc\nDd\u{2028}Ee\u{2028}Ff\u{2028}Gg\nHh";
+    let para = ParaAttrs { space_before: Some(6.0), space_after: Some(0.0), ..Default::default() };
+    let place = |height: f64, vj: V, limit: f64| {
+        let (mut d, sid, fid) = doc_with(text, Rect::new(0.0, 0.0, 300.0, height), para.clone());
+        d.story_mut(sid).unwrap().format_chars(0..text.len(), |f| {
+            f.over.size = Some(12.0);
+            f.over.leading = Some(designcraft_doc::Leading::Points(15.0));
+        });
+        let o = &mut d.item_mut(fid).unwrap().text_frame_mut().unwrap().options;
+        o.vertical_justification = vj;
+        o.vj_paragraph_spacing_limit = limit;
+        let cs = compose_story(&d, sid, &ComposeOptions::default());
+        cs.frames[0].lines.iter().map(|l| l.baseline).collect::<Vec<f64>>()
+    };
+    let first = place(400.0, V::Top, 0.0)[0];
+    // The frame leaves 68.26 pt below the last top-aligned baseline (the synthetic IDML case).
+    let height = first + 123.0 + 68.26;
+    let offsets = |b: Vec<f64>| b.iter().map(|y| y - first).collect::<Vec<f64>>();
+    let close = |got: &[f64], want: &[f64]| got.len() == want.len() && got.iter().zip(want).all(|(g, w)| (g - w).abs() < 0.01);
+    let top = offsets(place(height, V::Top, 0.0));
+    assert!(close(&top, &[0.0, 15.0, 36.0, 57.0, 72.0, 87.0, 102.0, 123.0]), "Top: {top:?}");
+    // Limit 0: 68.26 over 7 line gaps, 9.75 each.
+    let even = offsets(place(height, V::Justify, 0.0));
+    assert!(close(&even, &[0.0, 24.75, 55.50, 86.25, 111.0, 135.76, 160.51, 191.26]), "limit 0: {even:?}");
+    // Limit 6: the 3 paragraph gaps take 6 each, the other 50.26 goes 7.18 to each of the 7 line gaps.
+    let six = offsets(place(height, V::Justify, 6.0));
+    assert!(close(&six, &[0.0, 22.18, 56.36, 90.54, 112.72, 134.90, 157.08, 191.26]), "limit 6: {six:?}");
+    // A limit above the room: the paragraph gaps take all of it, the leading inside paragraphs stays 15.
+    let wide = offsets(place(height, V::Justify, 1000.0));
+    assert!(close(&wide, &[0.0, 15.0, 58.75, 102.51, 117.51, 132.51, 147.51, 191.26]), "limit 1000: {wide:?}");
+    // The limit changes only Justify.
+    assert!(close(&offsets(place(height, V::Bottom, 6.0)), &top.iter().map(|y| y + 68.26).collect::<Vec<_>>()));
+}
+
+/// The spacing limit works per column: a column that starts inside a paragraph has no paragraph gap
+/// at its top, and a hostile limit (negative, NaN) is taken as 0.
+#[test]
+fn vertical_justify_spacing_limit_is_per_column_and_sanitized() {
+    use designcraft_doc::VerticalJustification as V;
+    let text = "Aa\u{2028}Bb\u{2028}Cc\nDd\u{2028}Ee\nFf\u{2028}Gg\u{2028}Hh\nIi";
+    let place = |vj: V, limit: f64| {
+        let (mut d, sid, fid) = doc_with(text, Rect::new(0.0, 0.0, 300.0, 300.0), ParaAttrs::default());
+        d.story_mut(sid).unwrap().format_chars(0..text.len(), |f| {
+            f.over.size = Some(12.0);
+            f.over.leading = Some(designcraft_doc::Leading::Points(15.0));
+        });
+        let o = &mut d.item_mut(fid).unwrap().text_frame_mut().unwrap().options;
+        o.columns = 2;
+        o.gutter = 12.0;
+        o.balance_columns = true;
+        o.vertical_justification = vj;
+        o.vj_paragraph_spacing_limit = limit;
+        let cs = compose_story(&d, sid, &ComposeOptions::default());
+        cs.frames[0].lines.iter().map(|l| (l.column, l.para, l.baseline)).collect::<Vec<_>>()
+    };
+    let col = |ls: &[(u32, usize, f64)], c: u32| ls.iter().filter(|l| l.0 == c).map(|l| (l.1, l.2)).collect::<Vec<_>>();
+    let wide = place(V::Justify, 1000.0);
+    for c in 0..2 {
+        let lines = col(&wide, c);
+        assert!(lines.len() >= 3, "column {c}: {lines:?}");
+        assert!((lines.last().unwrap().1 - 300.0).abs() < 1e-6, "column {c} ends on the inner bottom: {lines:?}");
+        // Inside a paragraph the leading stays 15; all the room went to the paragraph gaps.
+        for w in lines.windows(2).filter(|w| w[0].0 == w[1].0) {
+            assert!((w[1].1 - w[0].1 - 15.0).abs() < 1e-6, "column {c}: {lines:?}");
+        }
+    }
+    for bad in [-5.0, f64::NAN, f64::INFINITY] {
+        assert_eq!(place(V::Justify, bad), place(V::Justify, 0.0), "limit {bad}");
+    }
+}
+
 #[test]
 fn same_para_style_spacing_replaces_space_between_same_style_paragraphs() {
     let rect = Rect::new(0.0, 0.0, 300.0, 700.0);
