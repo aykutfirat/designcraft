@@ -20,6 +20,7 @@ pub(crate) mod find;
 pub use find::same_find_domain;
 pub(crate) mod flex;
 mod fonts;
+pub mod frame_space;
 mod guides;
 mod index;
 mod inspect;
@@ -232,6 +233,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(interactive::specs());
         v.extend(preflight::specs());
         v.extend(story_layout::specs());
+        v.extend(frame_space::specs());
         v
     })
 }

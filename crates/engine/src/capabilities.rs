@@ -19,7 +19,16 @@
 ///   wrap sides and offsets swap. Every object stays with its page, except one whose page moves
 ///   between two pages of a spread that doesn't shuffle with no free edge: the command lists it
 ///   in `changedPage`.
-pub const CAPABILITIES: &[&str] = &["story.layout.cells", "table.sourceId", "layout.pages.sideChange"];
+/// - `layout.frames`: `layout.frames` reports every text frame on the pages (or those named by
+///   page, id or IDML `Self`): its box, text area, content height and the white below its last
+///   line, overset and thread neighbours, and the table rows it holds and keeps together.
+/// - `object.applyAutoSize`: fits frames to their text by their own Auto-Size settings on demand
+///   (opening a file doesn't), reporting what moved and the frames after.
+/// - `table.rowKeeps`: rows keep Keep with Next Row and Start Row (IDML `KeepWithNextRow`,
+///   `StartRow`), honoured in layout and set by `table.rowKeeps`; a run kept together that can't
+///   fit an empty column is a `keepWithNextRow` keep violation.
+pub const CAPABILITIES: &[&str] =
+    &["story.layout.cells", "table.sourceId", "layout.pages.sideChange", "layout.frames", "object.applyAutoSize", "table.rowKeeps"];
 
 /// Whether this build has capability `name`.
 pub fn has(name: &str) -> bool {

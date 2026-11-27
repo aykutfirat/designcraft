@@ -54,6 +54,29 @@ same references, and MCP's `batch` tool takes `commands` or `script` text with t
 `.epub`, `.html`, and `.rtf` or `.txt` (the story being edited or of the selected frame). A name with no extension
 is a PNG of the page; another extension is an error, and nothing runs.
 
+## How full each frame is
+
+`layout.frames {pages?, ids?, sourceIds?, all?}` reports, per text frame on the document's pages (page space,
+0-based document pages): its `box` and text `area`, `contentHeight` and `contentBottom` (the foot of its text: lines,
+tables, footnotes and anchored objects, in the column holding its last line), `freeHeight` (the white from there to
+the column's foot), each column's `bottom` and `free`, `overset`, `textEndsHere`, its thread neighbours, its
+`autoSize` setting and the table parts it shows (rows, repeated header rows, `keptTogether` row runs, `keepBroken`).
+`pages` sums each page: `maxFree` (the frame with the most white) and `totalFree`. `sourceIds` names frames by the
+`Self` they had in the IDML, which the report gives back as `sourceId` / `storySourceId`.
+
+Opening a file leaves frames at the sizes it gives them; `object.applyAutoSize {ids?, sourceIds?, pages?}` fits the
+frames whose Auto-Size is on to their text (one undo step, none when nothing moves) and returns `resized`
+(`from`/`to` boxes) and the frames' entries after.
+
+```sh
+designcraft-cli run --cmd 'file.openIdml={"path":"guide.idml"}' --cmd 'layout.frames={}'
+designcraft-cli run --cmd 'file.openIdml={"path":"guide.idml"}' --cmd 'object.applyAutoSize={}' --cmd 'layout.frames={"pages":[4]}'
+```
+
+Table rows keep InDesign's Row › Keep Options: `table.rowKeeps {keepWithNext?, startRow?, table?, rows?}` (IDML
+`KeepWithNextRow`, `StartRow`). A row never splits and header rows repeat in each part; a run kept together that
+doesn't fit an empty column parts and is reported by preflight as a `keepWithNextRow` keep violation.
+
 ## Color themes
 
 `color.extractTheme {id?}` previews up to five RGB colours from a placed raster image (or the selected image).
