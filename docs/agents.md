@@ -61,7 +61,11 @@ is a PNG of the page; another extension is an error, and nothing runs.
 tables, footnotes and anchored objects, in the column holding its last line), `freeHeight` (the white from there to
 the column's foot), each column's `bottom` and `free`, `overset`, `textEndsHere`, its thread neighbours, its
 `autoSize` setting and the table parts it shows (rows, repeated header rows, `keptTogether` row runs, `keepBroken`).
-`pages` sums each page: `maxFree` (the frame with the most white) and `totalFree`. `sourceIds` names frames by the
+`clearHeight` is that white cut short by another text frame on the page whose text starts in it, and `empty` marks a
+frame that shows nothing. `pages` sums each page by `clearHeight`: `maxFree` (the frame with the most white) and
+`totalFree`, leaving out unthreaded empty frames (listed in `emptyFrames`), and `textBottom`, the lowest text foot.
+White outside text frames (beside a picture, a page with no frame there) is not counted: `all: true` lists the other
+objects' boxes. `sourceIds` names frames by the
 `Self` they had in the IDML, which the report gives back as `sourceId` / `storySourceId`.
 
 Opening a file leaves frames at the sizes it gives them; `object.applyAutoSize {ids?, sourceIds?, pages?}` fits the

@@ -21,7 +21,7 @@ const MAX_NAMES: usize = 100_000;
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(query "layout.frames", "Frame Space", [], None,
-            "{pages?: [0-based page], ids?: [frame id], sourceIds?: [IDML Self], all?: false (also graphic frames, shapes and groups: box only)} → {frames: [{id, sourceId?, kind, page, box, story?, storySourceId?, area, columns: [{rect, bottom, free}], lines, contentHeight, contentBottom, freeHeight, upright, overset, storyOverset, textEndsHere, threadIndex, threadLength, prev, next, prevSourceId?, nextSourceId?, autoSize, tables: [{table, sourceId?, rect, rows: [row], repeated: [row], first, last, keptTogether: [[first, end]], keepBroken}]}], pages: [{page, size: [w, h], textFrames, maxFree: {frame, sourceId?, freeHeight} | null, totalFree}]}; page is the 0-based document page, positions are points from that page's top-left corner; box is the frame's outer box, area its text area (after insets), columns its text columns with the bottom of the text set in each and the white below it (free), lines the lines it holds, contentHeight the height from the area's top to the bottom of the text in the column holding the last line (lines, tables, footnotes and anchored objects), contentBottom that bottom on the page, freeHeight the white from there to the column's foot (the whole area when the frame holds no text); upright is false for a rotated or skewed frame, whose heights are then measured in the frame's own space; overset: the story's text runs out past this frame (its last); textEndsHere: the story's last line is in this frame; prev/next the frames before and after it in its thread; autoSize the frame's Auto-Size setting (off, heightOnly, widthOnly, heightAndWidth, heightAndWidthProportionally); a table entry is the part of a table this frame shows: its body and header rows, the header rows printed again (repeated), the row runs kept together by row spans and Keep with Next Row, and keepBroken when a run kept together was parted at this part's foot. Frames on parent pages are not listed (they print with each page's text); hidden objects and those on hidden layers are left out. pages sums each page's text frames: the frame with the most white and the white of all of them",
+            "{pages?: [0-based page], ids?: [frame id], sourceIds?: [IDML Self], all?: false (also graphic frames, shapes and groups: box only)} → {frames: [{id, sourceId?, kind, page, box, story?, storySourceId?, area, columns: [{rect, bottom, free}], lines, empty, lastColumn, contentHeight, contentBottom, freeHeight, clearHeight, upright, overset, storyOverset, textEndsHere, threadIndex, threadLength, prev, next, prevSourceId?, nextSourceId?, autoSize, tables: [{table, sourceId?, rect, rows: [row], repeated: [row], first, last, keptTogether: [[first, end]], keepBroken}]}], pages: [{page, size: [w, h], textFrames, emptyFrames: [frame id], maxFree: {frame, sourceId?, freeHeight, clearHeight} | null, totalFree, textBottom}]}; page is the 0-based document page, positions are points from that page's top-left corner; box is the frame's outer box, area its text area (after insets), columns its text columns with the bottom of the text set in each and the white below it (free), lines the lines it holds, empty: it shows nothing (no printing character, table, note or object), lastColumn the column holding its last line, contentHeight the height from the area's top to the bottom of the text in the column holding the last line (lines, tables, footnotes and anchored objects), contentBottom that bottom on the page, freeHeight the white from there to the column's foot (the whole area when the frame holds no text); clearHeight that white down to the top of another text frame on the page that shows something and starts in it across the column (stacked frames don't count each other's text as white); upright is false for a rotated or skewed frame, whose heights are then measured in the frame's own space; overset: the story's text runs out past this frame (its last); textEndsHere: the story's last line is in this frame; prev/next the frames before and after it in its thread; autoSize the frame's Auto-Size setting (off, heightOnly, widthOnly, heightAndWidth, heightAndWidthProportionally); a table entry is the part of a table this frame shows: its body and header rows, the header rows printed again (repeated), the row runs kept together by row spans and Keep with Next Row, and keepBroken when a run kept together was parted at this part's foot. Frames on parent pages are not listed (they print with each page's text); hidden objects and those on hidden layers are left out. pages sums each page's text frames by clearHeight: maxFree (the frame with the most) and totalFree, leaving out frames that show nothing and are not threaded (emptyFrames lists every frame that shows nothing); textBottom is the lowest text foot on the page",
             has_doc, frames),
         cmd!(
             "object.applyAutoSize",
@@ -57,7 +57,26 @@ fn placed(d: &Document, id: ItemId) -> Option<Placed> {
 }
 
 fn round(v: f64) -> f64 {
-    (v * 1000.0).round() / 1000.0
+    // `+ 0.0` turns a negative zero into zero.
+    (v * 1000.0).round() / 1000.0 + 0.0
+}
+
+/// A character that prints something: not white space, a control or a marker that holds a place
+/// (breaks, the anchors of tables and objects, index and cross-reference marks).
+fn prints(c: char) -> bool {
+    !(c.is_whitespace()
+        || c.is_control()
+        || matches!(c, '\u{200B}' | '\u{FEFF}' | '\u{E002}'..='\u{E006}' | '\u{E009}' | '\u{E00B}'..='\u{E00E}' | '\u{E010}'..='\u{E012}'))
+}
+
+/// Whether frame `ft` shows nothing: no line with a printing character, no table, note or object.
+fn shows_nothing(ft: Option<&FrameText>, text: &str) -> bool {
+    ft.is_none_or(|f| {
+        f.tables.is_empty()
+            && f.notes.is_empty()
+            && f.objects.is_empty()
+            && !f.lines.iter().any(|l| text.get(l.range.clone()).is_some_and(|t| t.chars().any(prints)))
+    })
 }
 
 fn r4(r: Rect) -> [f64; 4] {
@@ -191,6 +210,7 @@ fn text_entry(d: &Document, it: &Item, sid: StoryId, cs: &ComposedStory, at: &Pl
         "id": it.id.0, "kind": "text", "page": at.page, "box": r4(at.box_), "story": sid.0,
         "area": area.map(|a| r4(rect(a))), "columns": col_out, "lines": lines,
         "contentHeight": round(content_h), "contentBottom": content_bottom.map(round), "freeHeight": free.map(round),
+        "lastColumn": last_col, "empty": shows_nothing(ft, story.map_or("", |s| s.text.as_str())),
         "upright": up, "overset": story_overset && is_last, "storyOverset": story_overset, "textEndsHere": text_ends_here,
         "threadIndex": idx, "threadLength": frames.len(), "prev": prev.map(|i| i.0), "next": next.map(|i| i.0),
         "autoSize": tf.map_or("off", |t| auto_size_name(t.options.auto_size)), "tables": tables,
@@ -297,6 +317,7 @@ fn report(s: &mut Session, filter: &Filter, all: bool) -> Result<Value> {
             None => {}
         }
     }
+    clear_heights(&mut entries);
     let mut pages = Vec::new();
     for page in 0..doc.page_count() {
         let size = doc
@@ -308,19 +329,57 @@ fn report(s: &mut Session, filter: &Filter, all: bool) -> Result<Value> {
         if text.is_empty() && filter.names_any() {
             continue;
         }
-        let free = |e: &Value| e["freeHeight"].as_f64().unwrap_or(0.0);
-        let max = text.iter().copied().max_by(|a, b| free(a).total_cmp(&free(b)));
-        let total: f64 = text.iter().map(|e| free(e)).sum();
+        // A frame that shows nothing and has no thread is left out of the sums (a frame for
+        // decoration, or one a template left empty); an empty frame of a thread is white the
+        // story could fill.
+        let counted: Vec<&Value> = text.iter().copied().filter(|e| e["empty"] != json!(true) || e["threadLength"].as_u64() > Some(1)).collect();
+        let free = |e: &Value| e["clearHeight"].as_f64().unwrap_or(0.0);
+        let max = counted.iter().copied().max_by(|a, b| free(a).total_cmp(&free(b)));
+        let total: f64 = counted.iter().map(|e| free(e)).sum();
         let max = max.map(|e| {
-            let mut m = json!({"frame": e["id"], "freeHeight": e["freeHeight"]});
+            let mut m = json!({"frame": e["id"], "freeHeight": e["freeHeight"], "clearHeight": e["clearHeight"]});
             if let Some(s) = e.get("sourceId") {
                 m["sourceId"] = s.clone();
             }
             m
         });
-        pages.push(json!({"page": page, "size": size, "textFrames": text.len(), "maxFree": max, "totalFree": round(total)}));
+        let text_bottom = text.iter().filter(|e| e["empty"] != json!(true)).filter_map(|e| e["contentBottom"].as_f64()).max_by(f64::total_cmp);
+        let empty: Vec<&Value> = text.iter().filter(|e| e["empty"] == json!(true)).map(|e| &e["id"]).collect();
+        pages.push(json!({"page": page, "size": size, "textFrames": text.len(), "emptyFrames": empty, "maxFree": max,
+            "totalFree": round(total), "textBottom": text_bottom.map(round)}));
     }
     Ok(json!({"frames": entries, "pages": pages}))
+}
+
+/// Each upright text frame's `clearHeight`: the white below its last line (the top of its column when
+/// it shows nothing) down to its column's foot or to the top of another text frame on the page that
+/// shows something and starts in that white across the column, whichever comes first. A frame
+/// turned or skewed keeps its `freeHeight`.
+fn clear_heights(entries: &mut [Value]) {
+    let num = |v: &Value| v.as_f64().unwrap_or(f64::NAN);
+    let rect = |v: &Value| [num(&v[0]), num(&v[1]), num(&v[2]), num(&v[3])];
+    let shown: Vec<(Option<u64>, [f64; 4], u64)> = entries
+        .iter()
+        .filter(|e| e["kind"] == "text" && e["empty"] != json!(true))
+        .map(|e| (e["page"].as_u64(), rect(&e["box"]), e["id"].as_u64().unwrap_or(0)))
+        .collect();
+    for e in entries.iter_mut().filter(|e| e["kind"] == "text") {
+        let free = e["freeHeight"].clone();
+        let col = e["lastColumn"].as_u64().and_then(|c| usize::try_from(c).ok()).and_then(|c| e["columns"].get(c)).map(|c| rect(&c["rect"]));
+        let (Some(c), true, Some(page)) = (col, e["upright"] == json!(true), e["page"].as_u64()) else {
+            e["clearHeight"] = free;
+            continue;
+        };
+        let id = e["id"].as_u64().unwrap_or(0);
+        let start = e["contentBottom"].as_f64().filter(|_| e["empty"] != json!(true)).unwrap_or(c[1]);
+        let mut foot = c[3];
+        for (p, b, other) in &shown {
+            if *p == Some(page) && *other != id && b[0] < c[2] - 0.5 && b[2] > c[0] + 0.5 && b[1] >= start - 0.5 && b[1] < foot {
+                foot = b[1];
+            }
+        }
+        e["clearHeight"] = json!(round((foot - start).max(0.0)));
+    }
 }
 
 fn frames(s: &mut Session, p: &Value) -> Result<Value> {
@@ -458,7 +517,7 @@ mod tests {
         let out = s.execute("layout.frames", &json!({})).unwrap();
         let e = entry(&out, &e0["id"]);
         let area = e["area"].as_array().unwrap().iter().map(f).collect::<Vec<_>>();
-        assert_eq!(e["lines"], json!(1), "an empty story still sets its one empty line: {e}");
+        assert_eq!((e["lines"].clone(), e["empty"].clone()), (json!(1), json!(true)), "an empty story still sets its one empty line: {e}");
         assert!(f(&e["freeHeight"]) <= area[3] - area[1] + 0.01);
         let et = entry(&out, &t["id"]);
         let tables = et["tables"].as_array().unwrap();
@@ -518,6 +577,30 @@ mod tests {
         s.execute("edit.undo", &json!({})).unwrap();
         let undone = s.execute("layout.frames", &json!({"ids": [a["id"]]})).unwrap();
         assert!(f(&entry(&undone, &a["id"])["freeHeight"]) > 400.0);
+    }
+
+    /// Another frame's text starting in a frame's white cuts it short (clearHeight); a frame that
+    /// shows nothing is flagged and, unthreaded, left out of the page's sums.
+    #[test]
+    fn stacked_frames_and_empty_frames() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        let a = s.execute("frame.create", &json!({"rect": [72, 72, 300, 600], "content": "text", "text": "One.\nTwo.", "caret": false})).unwrap();
+        let b = s.execute("frame.create", &json!({"rect": [72, 200, 300, 260], "content": "text", "text": "Below.", "caret": false})).unwrap();
+        let e = s.execute("frame.create", &json!({"rect": [320, 72, 540, 700], "content": "text", "text": " \n", "caret": false})).unwrap();
+        let out = s.execute("layout.frames", &json!({})).unwrap();
+        let ea = entry(&out, &a["id"]);
+        assert!((f(&ea["clearHeight"]) - (200.0 - f(&ea["contentBottom"]))).abs() < 0.01, "{ea}");
+        assert!(f(&ea["freeHeight"]) > 400.0);
+        let eb = entry(&out, &b["id"]);
+        assert_eq!(eb["clearHeight"], eb["freeHeight"], "nothing below it");
+        let ee = entry(&out, &e["id"]);
+        assert_eq!((ee["empty"].clone(), ea["empty"].clone()), (json!(true), json!(false)));
+        let page = &out["pages"][0];
+        assert_eq!(page["emptyFrames"], json!([e["id"]]));
+        let want = f(&ea["clearHeight"]) + f(&eb["clearHeight"]);
+        assert!((f(&page["totalFree"]) - want).abs() < 0.01, "{page}");
+        assert_eq!(page["textBottom"], eb["contentBottom"]);
     }
 
     /// Frames named by the `Self` they were imported with.
