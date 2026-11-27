@@ -57,16 +57,17 @@ is a PNG of the page; another extension is an error, and nothing runs.
 ## How full each frame is
 
 `layout.frames {pages?, ids?, sourceIds?, all?}` reports, per text frame on the document's pages (page space,
-0-based document pages): its `box` and text `area`, `contentHeight` and `contentBottom` (the foot of its text: lines,
-tables, footnotes and anchored objects, in the column holding its last line), `freeHeight` (the white from there to
-the column's foot), each column's `bottom` and `free`, `overset`, `textEndsHere`, its thread neighbours, its
-`autoSize` setting and the table parts it shows (rows, repeated header rows, `keptTogether` row runs, `keepBroken`).
-`clearHeight` is that white cut short by another text frame on the page whose text starts in it, and `empty` marks a
-frame that shows nothing. `pages` sums each page by `clearHeight`: `maxFree` (the frame with the most white) and
-`totalFree`, leaving out unthreaded empty frames (listed in `emptyFrames`), and `textBottom`, the lowest text foot.
-White outside text frames (beside a picture, a page with no frame there) is not counted: `all: true` lists the other
-objects' boxes. `sourceIds` names frames by the
-`Self` they had in the IDML, which the report gives back as `sourceId` / `storySourceId`.
+0-based document pages): its `box` and text `area`, `contentBottom` (the foot of its text: lines, tables, footnotes and
+anchored objects, empty paragraphs included) and `inkBottom` (the foot of what prints), `freeHeight` (the white from
+the ink to the column's foot, cut at the page's bottom), each column's `foot`, `bottom`, `inkBottom` and `free`,
+`overset`, `textEndsHere`, its thread neighbours, its `autoSize` setting and the table parts it shows (rows, repeated
+header rows, `keptTogether` row runs, `keepBroken`). `clearHeight` is that white cut short by another text frame
+whose text, or a placed picture, starts in it across the column (shapes and lines don't cut it), and `empty` marks a
+frame that shows nothing. `pages` sums each page's upright frames by `clearHeight`: `maxFree` (the frame with the most
+white) and `totalFree`, leaving out unthreaded empty frames (listed in `emptyFrames`), and `textBottom`, the lowest
+ink on the page. Every frame is measured whatever a call names, so `pages`, `ids` and `sourceIds` (the `Self` a frame
+had in the IDML, given back as `sourceId` / `storySourceId`) only choose what is listed. White outside text frames
+(beside a picture, a page with no frame there) is not counted: `all: true` lists the other objects' boxes.
 
 Opening a file leaves frames at the sizes it gives them; `object.applyAutoSize {ids?, sourceIds?, pages?}` fits the
 frames whose Auto-Size is on to their text (one undo step, none when nothing moves) and returns `resized`
