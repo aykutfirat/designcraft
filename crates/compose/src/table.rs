@@ -404,8 +404,9 @@ pub(crate) fn place_table(
 }
 
 /// For each row, the end (exclusive) of the rows kept together with it: its span group (`group_end`),
-/// joined with the next group while a body row ends a group with Keep with Next Row. Header and
-/// footer rows keep only their span groups.
+/// joined with the next group while a body row ends a group with Keep with Next Row and the next
+/// group's first row has no Start Row (Start Row wins, as in InDesign). Header and footer rows keep
+/// only their span groups.
 fn kept_ends(table: &Table, group_end: &[usize], header: usize, body_end: usize) -> Vec<usize> {
     let n = group_end.len();
     let mut out: Vec<usize> = group_end.to_vec();
@@ -421,7 +422,10 @@ fn kept_ends(table: &Table, group_end: &[usize], header: usize, body_end: usize)
         }
         let ge = group_end.get(g0).copied().unwrap_or(g0 + 1).min(body_end);
         let keeps = ge.checked_sub(1).and_then(|last| table.rows.get(last)).is_some_and(|row| row.keep_with_next);
-        let end = if keeps && ge < body_end { out.get(ge).copied().unwrap_or(ge) } else { ge };
+        // Start Row wins over the row before's Keep with Next Row: the run ends above a row that
+        // starts a new column, frame or page.
+        let next_starts = table.rows.get(ge).is_some_and(|row| row.start != StartParagraph::Anywhere);
+        let end = if keeps && ge < body_end && !next_starts { out.get(ge).copied().unwrap_or(ge) } else { ge };
         for e in out.iter_mut().take(ge).skip(g0) {
             *e = end;
         }
@@ -1854,6 +1858,21 @@ mod row_keep_tests {
         assert_eq!(body_rows(&cs), vec![vec![1, 2, 3], vec![4, 5, 6], vec![]]);
         assert_eq!(cs.keep_violations.len(), 1, "{:?}", cs.keep_violations);
         assert_eq!(cs.keep_violations[0].reason, crate::KeepReason::WithNextRow);
+    }
+
+    /// Start Row inside a run kept together: Start Row wins, the run ends above it.
+    #[test]
+    fn start_row_wins_over_keep_with_next_row() {
+        let mut t = rows_table(6);
+        t.rows[2].keep_with_next = true;
+        t.rows[3].keep_with_next = true;
+        let cs = compose_three(t.clone());
+        assert_eq!(body_rows(&cs), vec![vec![1], vec![2, 3, 4], vec![5, 6]], "kept 2–4 move on together");
+        t.rows[3].start = designcraft_doc::StartParagraph::NextFrame;
+        assert_eq!(kept_row_groups(&t), vec![(3, 5)]);
+        let cs = compose_three(t);
+        assert_eq!(body_rows(&cs), vec![vec![1, 2], vec![3, 4, 5], vec![6]]);
+        assert!(cs.keep_violations.is_empty(), "{:?}", cs.keep_violations);
     }
 
     /// Header and footer rows don't join a body run; row spans still tie rows.

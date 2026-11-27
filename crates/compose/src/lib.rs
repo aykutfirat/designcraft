@@ -2236,7 +2236,8 @@ fn mark_keep_violations(doc: &Document, story: &Story, out: &mut ComposedStory) 
             bad.push(KeepViolation { para: pi, reason: KeepReason::WithNext });
         }
     }
-    // A table part ending on a body row kept with the next, the next part following.
+    // A table part ending on a body row kept with the next, the next part following (unless the
+    // next row's Start Row asked for the break: Start Row wins).
     for ft in &out.frames {
         for t in &ft.tables {
             let Some(table) = story.tables.get(&t.table) else { continue };
@@ -2245,6 +2246,7 @@ fn mark_keep_violations(doc: &Document, story: &Story, out: &mut ComposedStory) 
             let last = t.cells.iter().filter(|c| !c.repeated && c.row < body_end).map(|c| c.row).max();
             if !t.last
                 && last.and_then(|r| table.rows.get(r)).is_some_and(|row| row.keep_with_next)
+                && last.and_then(|r| table.rows.get(r + 1)).is_none_or(|row| row.start == StartParagraph::Anywhere)
                 && !bad.iter().any(|k| k.para == para && k.reason == KeepReason::WithNextRow)
             {
                 bad.push(KeepViolation { para, reason: KeepReason::WithNextRow });
