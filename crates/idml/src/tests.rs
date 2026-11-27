@@ -1064,6 +1064,32 @@ fn round_trips_tables() {
     assert_eq!(bt.options.alt_rows.as_ref().map(|a| a.first_color.as_str()), Some("Brand"));
 }
 
+/// Row › Keep Options: Keep with Next Row and Start Row are read from a Row and written back;
+/// a row without them keeps the defaults (InDesign: not kept, starts anywhere).
+#[test]
+fn row_keep_options_import_and_round_trip() {
+    let story = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<idPkg:Story xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="16.0">
+<Story Self="s1"><ParagraphStyleRange><CharacterStyleRange>
+<Table Self="tb" HeaderRowCount="0" FooterRowCount="0"><Row Self="r0" Name="0" KeepWithNextRow="true"/><Row Self="r1" Name="1" StartRow="NextFrame"/><Row Self="r2" Name="2"/><Column Self="c0" Name="0"/><Cell Self="a" Name="0:0"/><Cell Self="b" Name="0:1"/><Cell Self="c" Name="0:2"/></Table>
+</CharacterStyleRange></ParagraphStyleRange></Story>
+</idPkg:Story>"#;
+    let d = import_idml(&fixture_with_story(story)).unwrap();
+    let rows = |d: &Document| {
+        let t = d.stories.values().flat_map(|s| s.tables.values()).next().unwrap().clone();
+        t.rows.iter().map(|r| (r.keep_with_next, r.start)).collect::<Vec<_>>()
+    };
+    use designcraft_doc::StartParagraph::{Anywhere, NextFrame};
+    let want = vec![(true, Anywhere), (false, NextFrame), (false, Anywhere)];
+    assert_eq!(rows(&d), want);
+    let bytes = export_idml(&d);
+    let back = import_idml(&bytes).unwrap();
+    assert_eq!(rows(&back), want);
+    let xml = zip_text(&bytes, "Stories/");
+    assert_eq!(xml.matches("KeepWithNextRow=").count(), 1, "only the kept row writes it");
+    assert_eq!(xml.matches("StartRow=").count(), 1);
+}
+
 /// A table keeps the `Self` id it had in the IDML, so a tool can find it again in the next
 /// build of the same file; a table made in DesignCraft has none.
 #[test]

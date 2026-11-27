@@ -159,6 +159,7 @@ fn keep_violations(s: &Session, story: &designcraft_doc::Story, cs: &ComposedSto
             designcraft_compose::KeepReason::WithNext => "Keep with Next",
             designcraft_compose::KeepReason::AllLines => "Keep All Lines Together",
             designcraft_compose::KeepReason::StartEndLines => "Keep Lines Together at Start/End",
+            designcraft_compose::KeepReason::WithNextRow => "Keep with Next Row",
         };
         out.push(Issue {
             severity: "warning",

@@ -3,11 +3,15 @@
 //! Column widths are scaled down to fit the text column; each cell's story is composed into its
 //! cell (insets applied) with the regular composer; a row is as tall as its tallest single-row
 //! cell (or its fixed height); rows that don't fit continue in the next column / frame, repeating
-//! header (and footer) rows. Rows tied together by row spans never split.
+//! header (and footer) rows. A row never splits; rows tied together by row spans never part,
+//! and rows kept with the next (Keep with Next Row) move on together unless they don't fit an
+//! empty column. A body row with a Start Row option starts the next column, frame or page.
 
 use std::sync::Arc;
 
-use designcraft_doc::{Align, Cell, CellStroke, Document, ItemId, ParaProps, RowHeightMode, Table, TextFrameOptions, VerticalJustification};
+use designcraft_doc::{
+    Align, Cell, CellStroke, Document, ItemId, ParaProps, RowHeightMode, StartParagraph, Table, TextFrameOptions, VerticalJustification,
+};
 use designcraft_geom::{Point, Rect};
 
 use crate::{ComposeOptions, ComposedStory, Cursor, FrameSpec, Line};
@@ -296,6 +300,10 @@ pub(crate) fn place_table(
     let header = table.header_rows();
     let footer = table.footer_rows();
     let body_end = nr - footer;
+    let keep_end = kept_ends(table, &group_end, header, body_end);
+    // Rows before this one are set by their span groups alone: their Keep with Next Row didn't fit
+    // an empty column, so it gives way.
+    let mut keep_broken_until = 0usize;
     let sum = |m: &Measured, a: usize, b: usize| m.heights.get(a..b).map_or(0.0, |h| h.iter().sum::<f64>());
     let mut footer_h = sum(&m, body_end, nr);
     let o = &table.options;
@@ -324,19 +332,35 @@ pub(crate) fn place_table(
             break;
         }
         let ge = group_end[r].min(body_end).max(r + 1);
-        let gh = sum(&m, r, ge);
+        let ke = if r < keep_broken_until { ge } else { keep_end.get(r).copied().unwrap_or(ge).min(body_end).max(ge) };
+        // Start Row: a body row below other body rows of this part moves on as it asks.
+        let start = table.rows.get(r).map_or(StartParagraph::Anywhere, |row| row.start);
+        let forced = start != StartParagraph::Anywhere && body_placed > 0;
         let at_col_top = cur.last_baseline.is_none() && (top - col.y0).abs() < 1e-6;
-        if y + gh + footer_h <= col.y1 + 0.01 || (body_placed == 0 && at_col_top) {
-            if y + gh + footer_h > col.y1 + 0.01 && body_placed == 0 && at_col_top && y + gh > col.y1 + 0.01 {
-                // A row group taller than an empty column can never fit.
-                return false;
+        if !forced {
+            if y + sum(&m, r, ke) + footer_h <= col.y1 + 0.01 {
+                place_rows(&m, r..ke, &mut y, false, &mut frag_rows);
+                body_placed += 1;
+                r = ke;
+                continue;
             }
-            place_rows(&m, r..ge, &mut y, false, &mut frag_rows);
-            body_placed += 1;
-            r = ge;
-            continue;
+            if body_placed == 0 && at_col_top {
+                if ke > ge {
+                    // Rows kept together that don't fit an empty column part where they must.
+                    keep_broken_until = ke;
+                    continue;
+                }
+                if y + sum(&m, r, ge) > col.y1 + 0.01 {
+                    // A row group taller than an empty column can never fit.
+                    return false;
+                }
+                place_rows(&m, r..ge, &mut y, false, &mut frag_rows);
+                body_placed += 1;
+                r = ge;
+                continue;
+            }
         }
-        // Continue in the next column / frame.
+        // Continue in the next column / frame (or where Start Row asks).
         if body_placed > 0 {
             if o.repeat_footer {
                 place_rows(&m, body_end..nr, &mut y, true, &mut frag_rows);
@@ -345,7 +369,11 @@ pub(crate) fn place_table(
             first_frag = false;
         }
         let was_first = first_frag;
-        cur.next_column(cols);
+        if forced {
+            cur.start(start, cols, frames, doc);
+        } else {
+            cur.next_column(cols);
+        }
         if cur.fi >= frames.len() {
             return false;
         }
@@ -373,6 +401,74 @@ pub(crate) fn place_table(
     cur.last_descent = 0.0;
     cur.pending = o.space_after;
     true
+}
+
+/// For each row, the end (exclusive) of the rows kept together with it: its span group (`group_end`),
+/// joined with the next group while a body row ends a group with Keep with Next Row. Header and
+/// footer rows keep only their span groups.
+fn kept_ends(table: &Table, group_end: &[usize], header: usize, body_end: usize) -> Vec<usize> {
+    let n = group_end.len();
+    let mut out: Vec<usize> = group_end.to_vec();
+    let mut r = body_end.min(n);
+    // From the last body row up: a group whose last row keeps with the next ends where the next
+    // group's kept run ends.
+    while r > header {
+        let start = r - 1;
+        // The group holding row `start` begins at the first row whose group ends past `start`.
+        let mut g0 = start;
+        while g0 > header && group_end.get(g0 - 1).is_some_and(|&e| e > start) {
+            g0 -= 1;
+        }
+        let ge = group_end.get(g0).copied().unwrap_or(g0 + 1).min(body_end);
+        let keeps = ge.checked_sub(1).and_then(|last| table.rows.get(last)).is_some_and(|row| row.keep_with_next);
+        let end = if keeps && ge < body_end { out.get(ge).copied().unwrap_or(ge) } else { ge };
+        for e in out.iter_mut().take(ge).skip(g0) {
+            *e = end;
+        }
+        r = g0;
+    }
+    out
+}
+
+/// Rows kept together as [`place_table`] keeps them: `(first, end)` row ranges of more than one
+/// row, tied by row spans or by Keep with Next Row (body rows only).
+pub fn kept_row_groups(table: &Table) -> Vec<(usize, usize)> {
+    let (nr, nc) = (table.nrows(), table.ncols());
+    if nr == 0 || nc == 0 {
+        return Vec::new();
+    }
+    let owners = table.owners();
+    let mut group_end: Vec<usize> = (0..nr).map(|r| r + 1).collect();
+    let mut r = 0;
+    while r < nr {
+        let mut e = r + 1;
+        let mut i = r;
+        while i < e {
+            for c in 0..nc {
+                if owners.get(i * nc + c) == Some(&(i, c)) {
+                    let span = table.cells.get(i * nc + c).map_or(1, |cell| cell.row_span.max(1) as usize);
+                    e = e.max(i.saturating_add(span).min(nr));
+                }
+            }
+            i += 1;
+        }
+        for g in group_end.iter_mut().take(e).skip(r) {
+            *g = e;
+        }
+        r = e;
+    }
+    let (header, body_end) = (table.header_rows(), nr - table.footer_rows().min(nr));
+    let kept = kept_ends(table, &group_end, header, body_end);
+    let mut out = Vec::new();
+    let mut r = 0;
+    while r < nr {
+        let e = kept.get(r).copied().unwrap_or(r + 1).max(r + 1);
+        if e - r > 1 {
+            out.push((r, e));
+        }
+        r = e;
+    }
+    out
 }
 
 /// Build one fragment from its rows and push it (with its glyph-less line) to the current frame.
@@ -1649,5 +1745,126 @@ mod border_tests {
         assert_eq!(second.strokes.len(), 1);
         assert_eq!(second.strokes[0].stroke.weight, 4.0);
         assert_eq!(second.strokes[0].a.y, second.rect.y0);
+    }
+}
+
+#[cfg(test)]
+mod row_keep_tests {
+    use super::*;
+    use designcraft_doc::{ParaFormat, SpreadRef, build::NewDocument};
+
+    /// A header row and `body` body rows, each exactly 20pt, one column, no insets or strokes.
+    fn rows_table(body: usize) -> Table {
+        let mut table = Table::new(77, body, 1, 1, 0, 100.0);
+        table.options.border = CellStroke::none();
+        for row in &mut table.rows {
+            row.height = 20.0;
+            row.mode = RowHeightMode::Exactly;
+        }
+        for cell in &mut table.cells {
+            cell.insets = [0.0; 4];
+            cell.strokes = std::array::from_fn(|_| CellStroke::none());
+        }
+        table
+    }
+
+    /// The table set in three threaded frames 99pt tall (a header and three body rows fit one).
+    fn compose_three(table: Table) -> ComposedStory {
+        let mut doc = Document::new(&NewDocument::default());
+        let layer = doc.default_layer();
+        let mut ids = Vec::new();
+        let mut sid = None;
+        for i in 0..3 {
+            let y = 150.0 * i as f64;
+            let (id, s) = doc.add_text_frame(SpreadRef::Doc(0), Rect::new(0.0, y, 120.0, y + 99.0), layer, "", ParaFormat::default()).unwrap();
+            ids.push(id);
+            sid.get_or_insert(s);
+        }
+        doc.thread(ids[0], ids[1]).unwrap();
+        doc.thread(ids[1], ids[2]).unwrap();
+        let sid = sid.unwrap();
+        doc.story_mut(sid).unwrap().insert_table(0, table);
+        crate::compose_story(&doc, sid, &ComposeOptions::default())
+    }
+
+    /// Body rows (not repeated) each frame shows.
+    fn body_rows(cs: &ComposedStory) -> Vec<Vec<usize>> {
+        cs.frames
+            .iter()
+            .map(|f| {
+                let mut rows: Vec<usize> = f.tables.iter().flat_map(|t| t.cells.iter().filter(|c| !c.repeated && c.row > 0).map(|c| c.row)).collect();
+                rows.dedup();
+                rows
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rows_without_keeps_fill_each_frame() {
+        let cs = compose_three(rows_table(6));
+        assert_eq!(body_rows(&cs), vec![vec![1, 2, 3], vec![4, 5, 6], vec![]]);
+        assert!(cs.keep_violations.is_empty());
+    }
+
+    /// Keep with Next Row: row 3 moves on with row 4, so the first frame ends at row 2.
+    #[test]
+    fn a_row_kept_with_the_next_moves_on_with_it() {
+        let mut t = rows_table(6);
+        t.rows[3].keep_with_next = true;
+        assert_eq!(kept_row_groups(&t), vec![(3, 5)]);
+        let cs = compose_three(t);
+        assert!(!cs.is_overset());
+        assert_eq!(body_rows(&cs), vec![vec![1, 2], vec![3, 4, 5], vec![6]]);
+        assert!(cs.keep_violations.is_empty(), "{:?}", cs.keep_violations);
+        // The header repeats atop each continued part.
+        for f in &cs.frames[1..] {
+            assert!(f.tables[0].cells.iter().any(|c| c.row == 0 && c.repeated));
+        }
+    }
+
+    /// Start Row › Next Frame: row 2 starts the next frame though there is room for it.
+    #[test]
+    fn a_row_that_starts_the_next_frame() {
+        let mut t = rows_table(6);
+        t.rows[2].start = designcraft_doc::StartParagraph::NextFrame;
+        let cs = compose_three(t);
+        assert_eq!(body_rows(&cs), vec![vec![1], vec![2, 3, 4], vec![5, 6]]);
+        // The first body row of a part is already where it starts: no move.
+        let mut t = rows_table(6);
+        t.rows[4].start = designcraft_doc::StartParagraph::NextFrame;
+        let cs = compose_three(t);
+        assert_eq!(body_rows(&cs), vec![vec![1, 2, 3], vec![4, 5, 6], vec![]]);
+        let mut t = rows_table(6);
+        t.rows[1].start = designcraft_doc::StartParagraph::NextFrame;
+        assert_eq!(body_rows(&compose_three(t)), vec![vec![1, 2, 3], vec![4, 5, 6], vec![]], "the table's first body row");
+    }
+
+    /// Rows kept together that are taller than an empty frame part where they must (here the
+    /// first frame is already empty at the table's top), and the layout says so (a keep violation
+    /// on the table's paragraph); the table is not overset.
+    #[test]
+    fn rows_kept_together_taller_than_a_frame_part_and_say_so() {
+        let mut t = rows_table(6);
+        for r in 1..6 {
+            t.rows[r].keep_with_next = true;
+        }
+        assert_eq!(kept_row_groups(&t), vec![(1, 7)]);
+        let cs = compose_three(t);
+        assert!(!cs.is_overset());
+        assert_eq!(body_rows(&cs), vec![vec![1, 2, 3], vec![4, 5, 6], vec![]]);
+        assert_eq!(cs.keep_violations.len(), 1, "{:?}", cs.keep_violations);
+        assert_eq!(cs.keep_violations[0].reason, crate::KeepReason::WithNextRow);
+    }
+
+    /// Header and footer rows don't join a body run; row spans still tie rows.
+    #[test]
+    fn kept_groups_join_spans_and_keeps() {
+        let mut t = rows_table(6);
+        t.rows[0].keep_with_next = true;
+        t.rows[6].keep_with_next = true;
+        assert_eq!(kept_row_groups(&t), vec![]);
+        t.merge(designcraft_doc::CellRange::new(2, 0, 3, 0)).unwrap();
+        t.rows[3].keep_with_next = true;
+        assert_eq!(kept_row_groups(&t), vec![(2, 5)]);
     }
 }

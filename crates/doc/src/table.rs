@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::attrs::StartParagraph;
 use crate::ids::StoryId;
 use crate::item::{FirstBaseline, StrokeType, VerticalJustification};
 use crate::story::{CharFormat, ParaFormat, Story, TABLE_ANCHOR};
@@ -40,11 +41,26 @@ pub struct Row {
     pub height: f64,
     pub mode: RowHeightMode,
     pub kind: RowKind,
+    /// Cell Options › Rows and Columns › Keep with Next Row: the row is set in the same text
+    /// column as the row after it (a body row; a run of them moves on together).
+    #[serde(skip_serializing_if = "is_false")]
+    pub keep_with_next: bool,
+    /// Cell Options › Rows and Columns › Start Row: where a body row after the table's first
+    /// starts (the next column, frame or page, or anywhere).
+    #[serde(skip_serializing_if = "is_anywhere")]
+    pub start: StartParagraph,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+fn is_anywhere(s: &StartParagraph) -> bool {
+    *s == StartParagraph::Anywhere
 }
 
 impl Default for Row {
     fn default() -> Self {
-        Row { height: 3.0, mode: RowHeightMode::AtLeast, kind: RowKind::Body }
+        Row { height: 3.0, mode: RowHeightMode::AtLeast, kind: RowKind::Body, keep_with_next: false, start: StartParagraph::Anywhere }
     }
 }
 

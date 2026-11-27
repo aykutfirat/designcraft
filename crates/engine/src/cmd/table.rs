@@ -320,6 +320,15 @@ fn table_specs() -> Vec<CommandSpec> {
             set_row_height
         ),
         cmd!(
+            "table.rowKeeps",
+            "Row Keep Options",
+            [],
+            None,
+            "{keepWithNext?: bool (Keep with Next Row: the row moves on with the row after it), startRow?: anywhere|nextColumn|nextFrame|nextPage|nextOddPage|nextEvenPage (where the row starts when other body rows of its table are above it in the same text column), story?, table?, rows?: [a, b] | row? (default: the selection's rows)} → {rows: [a, b]}; a row never splits, header rows repeat in each part, and a run of rows kept together that is taller than an empty column parts where it must (preflight: keepViolation keepWithNextRow)",
+            in_table,
+            row_keeps
+        ),
+        cmd!(
             "table.setColumnWidth",
             "Column Width",
             [],
@@ -1199,6 +1208,42 @@ fn set_row_height(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         ok()
+    })
+}
+
+fn row_keeps(s: &mut Session, p: &Value) -> Result<Value> {
+    const ID: &str = "table.rowKeeps";
+    let g = target(s, p, ID)?;
+    let keep = match p.get("keepWithNext") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_bool().ok_or_else(|| bad(ID, format!("keepWithNext is true or false, not {v}")))?),
+    };
+    let start = match str_param(p, "startRow") {
+        None => None,
+        Some(v) => Some(match v {
+            "anywhere" => designcraft_doc::StartParagraph::Anywhere,
+            "nextColumn" => designcraft_doc::StartParagraph::NextColumn,
+            "nextFrame" => designcraft_doc::StartParagraph::NextFrame,
+            "nextPage" => designcraft_doc::StartParagraph::NextPage,
+            "nextOddPage" => designcraft_doc::StartParagraph::NextOddPage,
+            "nextEvenPage" => designcraft_doc::StartParagraph::NextEvenPage,
+            o => return Err(bad(ID, format!("unknown startRow `{o}`"))),
+        }),
+    };
+    if keep.is_none() && start.is_none() {
+        return Err(bad(ID, "give keepWithNext or startRow"));
+    }
+    let (r0, r1) = (g.range.r0, g.range.r1);
+    edit_table(s, &g, ID, |t| {
+        for row in t.rows.iter_mut().take(r1.saturating_add(1)).skip(r0) {
+            if let Some(k) = keep {
+                row.keep_with_next = k;
+            }
+            if let Some(st) = start {
+                row.start = st;
+            }
+        }
+        Ok(json!({"rows": [r0, r1]}))
     })
 }
 
@@ -2419,5 +2464,41 @@ mod resize_border_tests {
         assert_eq!(table(&s), before);
         s.execute("object.setFlags", &json!({"ids": [f], "locked": true})).unwrap();
         assert!(s.execute("table.resizeBorder", &json!({"frame": f, "table": t, "axis": "column", "index": 0, "delta": 5})).is_err());
+    }
+}
+
+#[cfg(test)]
+mod row_keep_tests {
+    use serde_json::json;
+
+    use crate::Session;
+
+    /// table.rowKeeps sets Keep with Next Row and Start Row on a row range, table.get shows them,
+    /// undo takes them back, and a call with neither option is refused.
+    #[test]
+    fn row_keeps_set_show_and_undo() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        let r = s.execute("frame.create", &json!({"rect": [72, 72, 472, 600], "content": "text", "text": ""})).unwrap();
+        s.execute("text.select", &json!({"story": r["story"], "anchor": 0, "focus": 0})).unwrap();
+        let t = s.execute("table.insert", &json!({"rows": 4, "cols": 2, "width": 240})).unwrap();
+        let tid = t["table"].clone();
+        let out = s.execute("table.rowKeeps", &json!({"table": tid, "rows": [1, 2], "keepWithNext": true})).unwrap();
+        assert_eq!(out["rows"], json!([1, 2]));
+        s.execute("table.rowKeeps", &json!({"table": tid, "row": 3, "startRow": "nextPage"})).unwrap();
+        let rows = |s: &Session| {
+            let st = s.doc().unwrap();
+            let t = st.doc.stories.values().flat_map(|x| x.tables.values()).next().unwrap().clone();
+            t.rows.iter().map(|r| (r.keep_with_next, r.start)).collect::<Vec<_>>()
+        };
+        use designcraft_doc::StartParagraph::{Anywhere, NextPage};
+        assert_eq!(rows(&s), vec![(false, Anywhere), (true, Anywhere), (true, Anywhere), (false, NextPage)]);
+        let got = s.execute("table.get", &json!({"table": tid})).unwrap().to_string();
+        assert!(got.contains("keepWithNext"), "{got}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(rows(&s)[3], (false, Anywhere));
+        assert!(s.execute("table.rowKeeps", &json!({"table": tid, "row": 0})).is_err());
+        assert!(s.execute("table.rowKeeps", &json!({"table": tid, "row": 0, "startRow": "sideways"})).is_err());
+        assert!(s.execute("table.rowKeeps", &json!({"table": tid, "row": 0, "keepWithNext": "yes"})).is_err());
     }
 }

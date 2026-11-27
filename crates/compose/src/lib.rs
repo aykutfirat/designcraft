@@ -344,6 +344,10 @@ pub enum KeepReason {
     StartEndLines,
     /// Keep with Next: separated from the next paragraph (or too few of its lines with it).
     WithNext,
+    /// A table row's Keep with Next Row: the row ends a part of its table, the next row starts
+    /// the next part (rows kept together taller than an empty column). Reported on the table's
+    /// paragraph.
+    WithNextRow,
 }
 
 impl KeepReason {
@@ -353,6 +357,7 @@ impl KeepReason {
             KeepReason::AllLines => "keepAllLines",
             KeepReason::StartEndLines => "keepStartEndLines",
             KeepReason::WithNext => "keepWithNext",
+            KeepReason::WithNextRow => "keepWithNextRow",
         }
     }
 }
@@ -2229,6 +2234,21 @@ fn mark_keep_violations(doc: &Document, story: &Story, out: &mut ComposedStory) 
             && next.first().is_some_and(|(c, n)| apart(c, &end.0) || (*n < pp.keep_with_next as usize && next.len() > 1))
         {
             bad.push(KeepViolation { para: pi, reason: KeepReason::WithNext });
+        }
+    }
+    // A table part ending on a body row kept with the next, the next part following.
+    for ft in &out.frames {
+        for t in &ft.tables {
+            let Some(table) = story.tables.get(&t.table) else { continue };
+            let Some(para) = ft.lines.get(t.line).map(|l| l.para) else { continue };
+            let body_end = table.nrows().saturating_sub(table.footer_rows());
+            let last = t.cells.iter().filter(|c| !c.repeated && c.row < body_end).map(|c| c.row).max();
+            if !t.last
+                && last.and_then(|r| table.rows.get(r)).is_some_and(|row| row.keep_with_next)
+                && !bad.iter().any(|k| k.para == para && k.reason == KeepReason::WithNextRow)
+            {
+                bad.push(KeepViolation { para, reason: KeepReason::WithNextRow });
+            }
         }
     }
     if bad.is_empty() {
