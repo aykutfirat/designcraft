@@ -7549,6 +7549,31 @@ fn oval_frame_sets_lines_inside_the_ellipse() {
     assert!(lines.iter().all(|l| w(l) >= 18.0 - 1e-6));
 }
 
+/// A numbered badge: one digit set in a circular text frame barely wider than 1.5 em of its size,
+/// first baseline at the cap height, centred vertically. The frame's own outline is what the
+/// designer drew, not an object cutting the column, so its narrow bands are not slivers to skip:
+/// the digit is set wherever it fits (InDesign prints such badges), not pushed out as overset.
+#[test]
+fn one_digit_fits_a_circle_barely_wider_than_one_and_a_half_em() {
+    let r = Rect::new(0.0, 0.0, 36.25, 36.25);
+    let (mut d, sid, fid) = doc_with("1", r, ParaAttrs { align: Some(designcraft_doc::Align::Center), ..Default::default() });
+    d.story_mut(sid).unwrap().paras[0].chars = designcraft_doc::CharAttrs { size: Some(24.0), ..Default::default() };
+    let it = d.item_mut(fid).unwrap();
+    it.path = designcraft_geom::shapes::ellipse(r);
+    let o = &mut it.text_frame_mut().unwrap().options;
+    o.first_baseline = FirstBaseline::CapHeight;
+    o.vertical_justification = designcraft_doc::VerticalJustification::Center;
+    let cs = compose_story(&d, sid, &ComposeOptions::default());
+    assert!(!cs.is_overset(), "the digit is pushed out of its circle");
+    let lines = all_lines(&cs);
+    assert_eq!(lines.len(), 1);
+    let l = lines[0];
+    assert!(l.end_x <= l.x1 + 0.5, "the digit overflows its slot: {} > {}", l.end_x, l.x1);
+    for p in [(l.x0, l.baseline - l.ascent), (l.x1, l.baseline - l.ascent), (l.x0, l.baseline), (l.x1, l.baseline)] {
+        assert!(in_ellipse(r, p), "slot corner {p:?} outside the circle");
+    }
+}
+
 #[test]
 fn oval_frame_keeps_lines_an_inset_inside_the_outline() {
     let r = Rect::new(0.0, 0.0, 300.0, 240.0);

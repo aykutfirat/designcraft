@@ -3250,7 +3250,8 @@ fn wrap_slot(
 /// object that lets text through on both sides has a segment on each side. When an object cuts
 /// the column, segments narrower than 1.5 em of `size` are skipped (slivers beside it); a column
 /// no object reaches is free however narrow (a one-character frame such as an article's closing
-/// tombstone). `line_start` is the story byte the line starts at (see [`Exclusion::wraps_line`]).
+/// tombstone), and so is the one band a convex shaped frame leaves (a digit in a round badge).
+/// `line_start` is the story byte the line starts at (see [`Exclusion::wraps_line`]).
 #[allow(clippy::too_many_arguments)]
 fn free_slots(f: &FrameSpec, col: Rect, y0: f64, y1: f64, desc: f64, size: f64, rtl: bool, line_start: usize) -> Vec<(f64, f64)> {
     // A shaped frame: the parts of the band its outline covers (a concave one can give several),
@@ -3268,7 +3269,11 @@ fn free_slots(f: &FrameSpec, col: Rect, y0: f64, y1: f64, desc: f64, size: f64, 
         }
         None => vec![(col.x0, col.x1)],
     };
-    let mut cut = f.outline.is_some();
+    // A shaped frame's own outline is the column the designer drew: a band it leaves in one piece
+    // is kept however narrow (a digit in a round badge just wider than 1.5 em), as a narrow
+    // rectangular column is; the line's first word must still fit it (`holds`). Only an outline
+    // that splits the band (a notch) leaves slivers beside the split, as an object cutting it would.
+    let mut cut = free.len() > 1;
     for ex in f.exclusions.iter().filter(|e| e.wraps_line(line_start)) {
         let r = ex.rect;
         let overlaps_band = r.y0 < y1 && r.y1 > y0;
