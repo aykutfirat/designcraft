@@ -3250,7 +3250,9 @@ fn wrap_slot(
 /// object that lets text through on both sides has a segment on each side. When an object cuts
 /// the column, segments narrower than 1.5 em of `size` are skipped (slivers beside it); a column
 /// no object reaches is free however narrow (a one-character frame such as an article's closing
-/// tombstone), and so is the one band a convex shaped frame leaves (a digit in a round badge).
+/// tombstone), and so is a band a shaped frame's outline leaves in one piece, convex or not (a
+/// digit in a round badge, the tip of a triangle or of a star's point); only where the outline
+/// splits the band in two or more are its narrow parts skipped as slivers.
 /// `line_start` is the story byte the line starts at (see [`Exclusion::wraps_line`]).
 #[allow(clippy::too_many_arguments)]
 fn free_slots(f: &FrameSpec, col: Rect, y0: f64, y1: f64, desc: f64, size: f64, rtl: bool, line_start: usize) -> Vec<(f64, f64)> {

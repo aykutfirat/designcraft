@@ -7574,6 +7574,41 @@ fn one_digit_fits_a_circle_barely_wider_than_one_and_a_half_em() {
     }
 }
 
+/// A frame drawn to a point (a triangle, apex up) sets lines from the tip down: a band the outline
+/// leaves in one piece is kept however narrow, so a short first word sets alone at the tip in a
+/// band narrower than 1.5 em; every line still fits its slot inside the triangle.
+#[test]
+fn a_short_word_sets_alone_in_the_narrow_tip_of_a_pointed_frame() {
+    let r = Rect::new(0.0, 0.0, 150.0, 150.0);
+    let tri = designcraft_geom::PathData::single(designcraft_geom::path::SubPath::polyline(
+        &[
+            designcraft_geom::kurbo::Point::new(75.0, 0.0),
+            designcraft_geom::kurbo::Point::new(150.0, 150.0),
+            designcraft_geom::kurbo::Point::new(0.0, 150.0),
+        ],
+        true,
+    ));
+    let text = ["a I of to a an I a of on a I to of a it a I"; 3].join(" ");
+    let (mut d, sid, fid) = doc_with(&text, r, ParaAttrs { align: Some(Align::Center), ..Default::default() });
+    d.item_mut(fid).unwrap().path = tri;
+    let cs = compose_story(&d, sid, &ComposeOptions::default());
+    let lines = all_lines(&cs);
+    assert!(lines.len() >= 6, "{}", lines.len());
+    let first = lines[0];
+    let words: Vec<char> =
+        first.glyphs.iter().filter(|g| g.visible).filter_map(|g| text[g.byte..].chars().next()).filter(|c| !c.is_whitespace()).collect();
+    assert_eq!(words, vec!['a'], "the tip holds the first word alone");
+    assert!(first.x1 - first.x0 < 18.0, "the tip's band is narrower than 1.5 em: {}", first.x1 - first.x0);
+    // Inside the triangle: half its width at depth y is y / 2 about the centre line x = 75.
+    let inside = |(x, y): (f64, f64)| (-0.01..=150.01).contains(&y) && (x - 75.0).abs() <= y / 2.0 + 0.01;
+    for l in &lines {
+        for p in line_corners(l).into_iter().take(2).chain([(l.x0, l.baseline), (l.x1, l.baseline)]) {
+            assert!(inside(p), "line corner {p:?} outside the triangle");
+        }
+        assert!(l.end_x <= l.x1 + 0.5, "line overflows its slot: {} > {}", l.end_x, l.x1);
+    }
+}
+
 #[test]
 fn oval_frame_keeps_lines_an_inset_inside_the_outline() {
     let r = Rect::new(0.0, 0.0, 300.0, 240.0);
