@@ -912,58 +912,106 @@ impl Graphic {
         self.fit_into(frame, mode)
     }
 
-    /// The graphic transform that covers `frame` (the frame's inner rect) while keeping the crop:
-    /// the picture is scaled about the point of it now at the frame's centre, by the smallest
-    /// factor (never below 1) at which its bounding box is as large as the frame both ways, then
-    /// moved by the least distance that leaves no side bare. Rotation and flips are kept; a
-    /// picture that already covers the frame is returned unchanged.
-    pub fn covered_keeping_crop(&self, frame: Rect) -> Option<Affine> {
+    /// How the picture sits against `region`, a convex outline in the frame's inner space (see
+    /// [`Item::fit_region`]): measured on the picture's own shape (its rectangle through its
+    /// transform, so a turned or sheared picture is a parallelogram), not its bounding box.
+    /// `None` when the picture has no size or its transform is singular.
+    pub fn cover_of(&self, region: &[Point]) -> Option<Cover> {
         let (nw, nh) = self.size;
-        if nw <= 0.0 || nh <= 0.0 || frame.width() <= 0.0 || frame.height() <= 0.0 {
+        let inv = self.pixel_space()?;
+        let rb = bbox(region)?;
+        let pic: Vec<Point> = [(0.0, 0.0), (nw, 0.0), (nw, nh), (0.0, nh)].iter().map(|p| self.xf * Point::new(p.0, p.1)).collect();
+        // The picture's slab widths in its own axes against the frame's extent in those axes: a
+        // parallelogram covers a set exactly when each of its two slabs does.
+        let q: Vec<Point> = region.iter().map(|p| inv * *p).collect();
+        let qb = bbox(&q)?;
+        let scale = (qb.width() / nw).max(qb.height() / nh);
+        // Covered exactly when every point of the (convex) outline is inside the picture; a
+        // hundredth of a point of slack, measured in the picture's pixels.
+        let slack = 0.01 * (inv.as_coeffs()[0].hypot(inv.as_coeffs()[1])).max(inv.as_coeffs()[2].hypot(inv.as_coeffs()[3]));
+        let covers = q.iter().all(|p| p.x >= -slack && p.y >= -slack && p.x <= nw + slack && p.y <= nh + slack);
+        let bare = match (bare_along(&pic, region, false), bare_along(&pic, region, true)) {
+            (Some((top, bottom)), Some((left, right))) => [top, left, bottom, right],
+            // The picture misses the outline altogether: all of it is bare.
+            _ => [rb.height(), rb.width(), rb.height(), rb.width()],
+        };
+        let bare = if covers { [0.0; 4] } else { bare };
+        Some(Cover { bare, covers, scale })
+    }
+
+    /// The inverse of the picture's transform (frame inner space to picture pixels); `None` when
+    /// the picture has no size or the transform is singular.
+    fn pixel_space(&self) -> Option<Affine> {
+        let (nw, nh) = self.size;
+        let det = self.xf.determinant();
+        (nw > 0.0 && nh > 0.0 && det.abs() > 1e-12 && det.is_finite()).then(|| self.xf.inverse())
+    }
+
+    /// The graphic transform that covers `region` (the frame's outline in its inner space, see
+    /// [`Item::fit_region`]) while keeping the crop: the picture is scaled about the point of it
+    /// now at the centre of the region's box, by the smallest factor (never below 1) at which its
+    /// own shape (not its bounding box) can cover the region, then moved along its own axes by
+    /// the least distance that leaves nothing bare. Rotation, shear and flips are kept; a picture
+    /// that already covers the region is returned unchanged.
+    pub fn covered_keeping_crop(&self, region: &[Point]) -> Option<Affine> {
+        let (nw, nh) = self.size;
+        let inv = self.pixel_space()?;
+        let rb = bbox(region)?;
+        if rb.width() <= 0.0 || rb.height() <= 0.0 {
             return None;
         }
-        let cur = self.xf.transform_rect_bbox(Rect::new(0.0, 0.0, nw, nh));
-        if !(cur.width() > 1e-9 && cur.height() > 1e-9 && cur.width().is_finite() && cur.height().is_finite()) {
-            return None;
-        }
-        let k = (frame.width() / cur.width()).max(frame.height() / cur.height()).max(1.0);
-        let c = frame.center();
-        let about = Affine::translate((c.x, c.y)) * Affine::scale(k) * Affine::translate((-c.x, -c.y));
-        let b = about.transform_rect_bbox(cur);
-        let least = |lo: f64, hi: f64, f0: f64, f1: f64| {
-            if lo > f0 {
-                f0 - lo
-            } else if hi < f1 {
-                f1 - hi
+        let q: Vec<Point> = region.iter().map(|p| inv * *p).collect();
+        let qb = bbox(&q)?;
+        let k = (qb.width() / nw).max(qb.height() / nh).max(1.0);
+        // A uniform scale about the frame point c is, in picture space, the same scale about the
+        // picture point under c: the region's points move towards it by 1/k.
+        let c = inv * rb.center();
+        let q: Vec<Point> = q.iter().map(|p| c + (*p - c) / k).collect();
+        let qb = bbox(&q)?;
+        let least = |lo: f64, hi: f64, n: f64| {
+            if lo < 0.0 {
+                lo
+            } else if hi > n {
+                hi - n
             } else {
                 0.0
             }
         };
-        let t = (least(b.x0, b.x1, frame.x0, frame.x1), least(b.y0, b.y1, frame.y0, frame.y1));
-        Some(Affine::translate(t) * about * self.xf)
+        let d = (least(qb.x0, qb.x1, nw), least(qb.y0, qb.y1, nh));
+        let rc = rb.center();
+        let about = Affine::translate((rc.x, rc.y)) * Affine::scale(k) * Affine::translate((-rc.x, -rc.y));
+        Some(about * self.xf * Affine::translate(d))
     }
 
     /// Fits the graphic into `area` (frame inner space) by scaling its current transform: the
     /// picture's own rotation, skew and flips are kept, and only its bounding box in the frame's
-    /// space is scaled (uniformly for the proportional modes) and placed at the reference point.
-    /// Fill gives the smallest uniform scale at which the bounding box covers `area`.
+    /// space is scaled (uniformly for the proportional modes) and placed at the reference point,
+    /// as InDesign fits a turned picture by its bounding box. Fill gives the smallest uniform
+    /// scale at which the bounding box covers `area` (a turned picture then leaves the area's
+    /// corners bare: [`Graphic::cover_of`] says so); Fit Content to Frame scales the box's width
+    /// and height apart, which shears a turned picture. A transform with no extent (zero scale)
+    /// keeps no orientation: the picture is fitted from its natural size.
     fn fit_into(&self, area: Rect, mode: Fitting) -> Option<Affine> {
         let (nw, nh) = self.size;
         if nw <= 0.0 || nh <= 0.0 || area.width() <= 0.0 || area.height() <= 0.0 {
             return None;
         }
-        let cur = self.xf.transform_rect_bbox(Rect::new(0.0, 0.0, nw, nh));
+        let extent = |xf: Affine| {
+            let b = xf.transform_rect_bbox(Rect::new(0.0, 0.0, nw, nh));
+            (b.width() > 1e-9 && b.height() > 1e-9 && b.width().is_finite() && b.height().is_finite()).then_some(b)
+        };
+        let (base, cur) = match extent(self.xf) {
+            Some(b) => (self.xf, b),
+            None => (Affine::IDENTITY, Rect::new(0.0, 0.0, nw, nh)),
+        };
         let (cw, ch) = (cur.width(), cur.height());
-        if !(cw > 1e-9 && ch > 1e-9 && cw.is_finite() && ch.is_finite()) {
-            return None;
-        }
         let (fx, fy) = ([0.0, 0.5, 1.0][(self.fit_align % 3) as usize], [0.0, 0.5, 1.0][(self.fit_align / 3).min(2) as usize]);
         let place = |w: f64, h: f64| (area.x0 + (area.width() - w) * fx, area.y0 + (area.height() - h) * fy);
         // Scale the current bounding box by (sx, sy) about the frame's origin, then move its
         // top-left corner to where the reference point puts a box of the new size.
         let scaled = |sx: f64, sy: f64| {
             let (x, y) = place(cw * sx, ch * sy);
-            Affine::translate((x - cur.x0 * sx, y - cur.y0 * sy)) * Affine::scale_non_uniform(sx, sy) * self.xf
+            Affine::translate((x - cur.x0 * sx, y - cur.y0 * sy)) * Affine::scale_non_uniform(sx, sy) * base
         };
         Some(match mode {
             Fitting::None => return None,
@@ -979,6 +1027,95 @@ impl Graphic {
             Fitting::CenterContent => scaled(1.0, 1.0),
         })
     }
+}
+
+/// How a placed picture sits against its frame's outline ([`Graphic::cover_of`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cover {
+    /// The deepest bare gap in from each side of the outline, [top, left, bottom, right]: for
+    /// top, the most, over the columns the picture reaches, between the outline's top edge and
+    /// the picture's (a column it misses counts for left or right); 0 when that side is covered,
+    /// the whole outline when the picture misses it.
+    pub bare: [f64; 4],
+    /// The picture covers the whole outline (to within 0.01 pt).
+    pub covers: bool,
+    /// The uniform factor at which the picture's own shape would just cover the outline (moved as
+    /// needed): above 1 it is too small, below 1 larger than covering needs.
+    pub scale: f64,
+}
+
+/// The bounding box of some points; `None` for none or a non-finite one.
+fn bbox(pts: &[Point]) -> Option<Rect> {
+    let first = pts.first()?;
+    let r = pts.iter().fold(Rect::from_points(*first, *first), |r, p| r.union_pt(*p));
+    (r.x0.is_finite() && r.y0.is_finite() && r.x1.is_finite() && r.y1.is_finite()).then_some(r)
+}
+
+/// Where the line at `at` across axis x (or y, `rows`) enters and leaves the convex polygon
+/// `poly`: the least and most of the other coordinate. `None` when it misses.
+fn cut(poly: &[Point], at: f64, rows: bool) -> Option<(f64, f64)> {
+    let ab = |p: Point| if rows { (p.y, p.x) } else { (p.x, p.y) };
+    let mut out: Option<(f64, f64)> = None;
+    for (i, p) in poly.iter().enumerate() {
+        let ((pa, pb), (qa, qb)) = (ab(*p), ab(poly[(i + 1) % poly.len()]));
+        let mut hit = |v: f64| out = Some(out.map_or((v, v), |(lo, hi)| (lo.min(v), hi.max(v))));
+        if (pa - at).abs() <= 1e-9 {
+            hit(pb);
+        }
+        if (pa < at && at < qa) || (qa < at && at < pa) {
+            hit(pb + (qb - pb) * (at - pa) / (qa - pa));
+        }
+    }
+    out
+}
+
+/// The convex hull of some points, counter-clockwise in y-up terms (Andrew's monotone chain);
+/// points that are not finite are left out.
+fn hull(mut pts: Vec<Point>) -> Vec<Point> {
+    pts.retain(|p| p.x.is_finite() && p.y.is_finite());
+    pts.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+    pts.dedup_by(|a, b| (a.x - b.x).abs() < 1e-9 && (a.y - b.y).abs() < 1e-9);
+    if pts.len() < 3 {
+        return pts;
+    }
+    let turn = |o: Point, a: Point, b: Point| (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+    let mut out: Vec<Point> = Vec::with_capacity(pts.len() * 2);
+    for pass in 0..2 {
+        let start = out.len();
+        let seq: Box<dyn Iterator<Item = &Point>> = if pass == 0 { Box::new(pts.iter()) } else { Box::new(pts.iter().rev()) };
+        for p in seq {
+            while out.len() >= start + 2 && turn(out[out.len() - 2], out[out.len() - 1], *p) <= 0.0 {
+                out.pop();
+            }
+            out.push(*p);
+        }
+        out.pop();
+    }
+    out
+}
+
+/// The deepest bare gaps of the convex `region` that `pic` (a convex polygon) leaves on its two
+/// sides across `rows` (top and bottom over columns; left and right over rows, `rows` true), over
+/// the columns (rows) the picture reaches: a column it misses is bare from the side, counted by
+/// the rows. `None` when it reaches none of the region's.
+fn bare_along(pic: &[Point], region: &[Point], rows: bool) -> Option<(f64, f64)> {
+    let coord = |p: &Point| if rows { p.y } else { p.x };
+    let span = |poly: &[Point]| poly.iter().map(coord).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)));
+    let (r0, r1) = span(region);
+    let (p0, p1) = span(pic);
+    let (from, to) = (r0.max(p0), r1.min(p1));
+    if from > to {
+        return None;
+    }
+    let mut out: Option<(f64, f64)> = None;
+    // Between breakpoints both edges are straight, so the gaps are greatest at one: the vertices
+    // of either polygon, and the ends of the shared span.
+    for at in region.iter().chain(pic).map(coord).chain([from, to]).filter(|v| *v >= from && *v <= to) {
+        let (Some((f0, f1)), Some((g0, g1))) = (cut(region, at, rows), cut(pic, at, rows)) else { continue };
+        let (lo, hi) = ((g0 - f0).clamp(0.0, f1 - f0), (f1 - g1).clamp(0.0, f1 - f0));
+        out = Some(out.map_or((lo, hi), |(a, b)| (a.max(lo), b.max(hi))));
+    }
+    out
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1549,6 +1686,21 @@ impl Item {
     /// Inner-space bounds of the path (the frame's "geometric bounds" before transform).
     pub fn inner_bounds(&self) -> Rect {
         self.path.bounds().unwrap_or(Rect::ZERO)
+    }
+
+    /// The outline a picture is measured against when it is fitted or reported (see
+    /// [`Graphic::cover_of`]), in the frame's inner space: the convex hull of the frame's path,
+    /// curves flattened to within 0.05 pt (an ellipse's curve, a polygon's corners). A concave
+    /// frame counts as its hull and corner options (rounded, bevelled) as square corners, so the
+    /// measure errs towards calling a corner bare. Empty for a frame with no path.
+    pub fn fit_region(&self) -> Vec<Point> {
+        use designcraft_geom::kurbo::{PathEl, flatten};
+        let mut pts = Vec::new();
+        flatten(self.path.to_bezpath(), 0.05, |el| match el {
+            PathEl::MoveTo(p) | PathEl::LineTo(p) => pts.push(p),
+            _ => {}
+        });
+        hull(pts)
     }
 
     /// The box a gradient feather spans, in item space: the path's bounds, or a group's visible

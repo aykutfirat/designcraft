@@ -4,7 +4,7 @@
 //! are not applied by the menu commands.
 use designcraft_doc::{Content, ItemId};
 use designcraft_engine::{Session, cmd::base64_encode};
-use designcraft_geom::{Affine, Rect};
+use designcraft_geom::{Affine, Point, Rect};
 use serde_json::json;
 
 /// A 600 × 300 pixel picture placed at 144 × 72 pt, its frame then cropped to 100 × 100 pt.
@@ -67,7 +67,14 @@ fn fill_covers_the_frame_at_the_smallest_scale_centred() {
 #[test]
 fn a_rotated_frame_fills_in_its_own_space() {
     let (mut s, id) = square_crop();
-    edit(&mut s, id, |it| it.xf = Affine::translate((300.0, 300.0)) * Affine::rotate(0.5) * it.xf);
+    // A turned frame carrying uneven crop amounts (as an imported one does): the menu's Fill
+    // fits the frame's own inner rect, centred, whatever the turn and the crop.
+    edit(&mut s, id, |it| {
+        it.xf = Affine::translate((300.0, 300.0)) * Affine::rotate(0.5) * it.xf;
+        if let Content::Graphic(g) = &mut it.content {
+            g.crop = [12.0, -30.0, 4.0, 50.0];
+        }
+    });
     fit(&mut s, id, "fillProportionally");
     close(shown(&s, id), [-50.0, 0.0, 150.0, 100.0]);
 }
@@ -226,4 +233,159 @@ fn cover_keeping_crop_keeps_an_off_centre_crop_where_fill_would_re_centre_it() {
     fit(&mut s, id, "fillProportionally");
     let f = shown(&s, id);
     assert!(((f[0] + f[2]) / 2.0 - 50.0).abs() < 1e-9 && ((b[0] + b[2]) / 2.0 - 50.0).abs() > 20.0, "{f:?} {b:?}");
+}
+
+/// Turns the picture by `rad` about its own centre as it sits in the frame.
+fn turn_picture(s: &mut Session, id: ItemId, rad: f64) {
+    edit(s, id, |it| {
+        if let Content::Graphic(g) = &mut it.content {
+            let c = g.xf * Point::new(g.size.0 / 2.0, g.size.1 / 2.0);
+            g.xf = Affine::translate((c.x, c.y)) * Affine::rotate(rad) * Affine::translate((-c.x, -c.y)) * g.xf;
+        }
+    });
+}
+
+/// The deepest bare gap below the frame's top edge over the columns the picture reaches, found by
+/// walking down columns of the 100 pt square inner box in small steps (a brute-force check, independent of the engine's measure).
+fn bare_top_by_scan(s: &Session, id: ItemId) -> f64 {
+    let (r, g) = graphic(s, id);
+    let inv = g.xf.inverse();
+    let inside = |x: f64, y: f64| {
+        let q = inv * Point::new(r.x0 + x, r.y0 + y);
+        q.x >= -1e-6 && q.y >= -1e-6 && q.x <= g.size.0 + 1e-6 && q.y <= g.size.1 + 1e-6
+    };
+    let mut worst: f64 = 0.0;
+    for i in 0..=400 {
+        let x = 100.0 * f64::from(i) / 400.0;
+        // A column the picture misses counts for the sides, not the top.
+        if let Some(gap) = (0..=4000).map(|j| 100.0 * f64::from(j) / 4000.0).find(|y| inside(x, *y)) {
+            worst = worst.max(gap);
+        }
+    }
+    worst
+}
+
+fn picture(s: &mut Session, id: ItemId) -> serde_json::Value {
+    s.execute("layout.frames", &json!({"ids": [id.0], "all": true})).unwrap()["frames"][0]["picture"].clone()
+}
+
+#[test]
+fn a_thirty_degree_picture_after_fill_is_reported_bare_and_cover_keeping_crop_covers_it() {
+    let (mut s, id) = square_crop();
+    turn_picture(&mut s, id, 30f64.to_radians());
+    // Fill scales the turned picture's bounding box (as InDesign does): the box covers the
+    // frame, the picture's own shape leaves its corners bare, and layout.frames says so.
+    fit(&mut s, id, "fillProportionally");
+    let p = picture(&mut s, id);
+    assert_eq!(p["covers"], json!(false), "{p}");
+    let bare: Vec<f64> = p["bare"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+    assert!(bare.iter().all(|v| *v > 1.0), "every side has a bare corner: {p}");
+    let scan = bare_top_by_scan(&s, id);
+    assert!((bare[0] - scan).abs() < 0.3, "bare top {} vs scan {scan} (columns 0.25 pt apart): {p}", bare[0]);
+    assert!(p["coverScale"].as_f64().unwrap() > 1.0, "{p}");
+    // The crop-keeping cover makes the picture's own shape cover the square, still turned 30°.
+    fit(&mut s, id, "coverKeepingCrop");
+    let p = picture(&mut s, id);
+    assert_eq!((p["covers"].clone(), p["bare"].clone()), (json!(true), json!([0.0, 0.0, 0.0, 0.0])), "{p}");
+    assert!((p["coverScale"].as_f64().unwrap() - 1.0).abs() < 1e-6, "just covers: {p}");
+    assert!(bare_top_by_scan(&s, id) < 0.03);
+    let c = graphic(&s, id).1.xf.as_coeffs();
+    assert!((c[1].atan2(c[0]).to_degrees() - 30.0).abs() < 1e-6, "{c:?}");
+}
+
+#[test]
+fn a_forty_five_degree_picture_after_fill_leaves_all_four_corners_bare() {
+    let (mut s, id) = square_crop();
+    turn_picture(&mut s, id, 45f64.to_radians());
+    fit(&mut s, id, "fillProportionally");
+    let p = picture(&mut s, id);
+    assert_eq!(p["covers"], json!(false), "{p}");
+    assert!(p["bare"].as_array().unwrap().iter().all(|v| v.as_f64().unwrap() > 1.0), "{p}");
+    let scan = bare_top_by_scan(&s, id);
+    assert!((p["bare"][0].as_f64().unwrap() - scan).abs() < 0.3, "scan {scan} (columns 0.25 pt apart): {p}");
+    // Its bounding box does cover the frame: the old report (bounding boxes) said covers true.
+    let b = shown(&s, id);
+    assert!(b[0] <= 1e-9 && b[1] <= 1e-9 && b[2] >= 100.0 - 1e-9 && b[3] >= 100.0 - 1e-9, "{b:?}");
+}
+
+#[test]
+fn an_ellipse_frame_is_covered_when_its_ellipse_is() {
+    // The 2:1 picture turned 45° with its short side 100 pt, centred in the 100 pt square: it
+    // covers the circle the square holds but not two of the square's corners.
+    let place = |s: &mut Session, id: ItemId| {
+        edit(s, id, |it| {
+            let r = it.inner_bounds();
+            if let Content::Graphic(g) = &mut it.content {
+                g.xf = Affine::translate((r.x0 + 50.0, r.y0 + 50.0))
+                    * Affine::rotate(45f64.to_radians())
+                    * Affine::scale(100.0 / 300.0)
+                    * Affine::translate((-300.0, -150.0));
+            }
+        });
+    };
+    let (mut s, id) = square_crop();
+    place(&mut s, id);
+    let p = picture(&mut s, id);
+    assert_eq!(p["covers"], json!(false), "the square's corners are bare: {p}");
+    let (mut s, id) = square_crop();
+    edit(&mut s, id, |it| {
+        it.path = designcraft_geom::shapes::ellipse(it.inner_bounds());
+        it.shape = designcraft_doc::Shape::Oval;
+    });
+    place(&mut s, id);
+    let p = picture(&mut s, id);
+    assert_eq!((p["covers"].clone(), p["bare"].clone(), p["clipped"].clone()), (json!(true), json!([0.0, 0.0, 0.0, 0.0]), json!(false)), "{p}");
+    assert!((p["coverScale"].as_f64().unwrap() - 1.0).abs() < 1e-3, "{p}");
+}
+
+#[test]
+fn fit_content_to_frame_shears_a_turned_picture_to_the_frame() {
+    // Fit Content to Frame scales the turned picture's bounding box to the frame's width and
+    // height apart, as on the bounding box: the turned picture is sheared (documented).
+    let (mut s, id) = square_crop();
+    turn_picture(&mut s, id, 30f64.to_radians());
+    fit(&mut s, id, "fitContentToFrame");
+    close(shown(&s, id), [0.0, 0.0, 100.0, 100.0]);
+    let c = graphic(&s, id).1.xf.as_coeffs();
+    let dot = c[0] * c[2] + c[1] * c[3];
+    assert!(dot.abs() > 1e-6, "the picture's axes are no longer square: {c:?}");
+}
+
+#[test]
+fn a_picture_scaled_to_nothing_is_fitted_from_its_natural_size() {
+    let (mut s, id) = square_crop();
+    edit(&mut s, id, |it| {
+        if let Content::Graphic(g) = &mut it.content {
+            g.xf = Affine::scale(0.0);
+        }
+    });
+    fit(&mut s, id, "fillProportionally");
+    close(shown(&s, id), [-50.0, 0.0, 150.0, 100.0]);
+}
+
+/// A flipped picture in a frame whose Frame Fitting Options are set: the options' fitting keeps
+/// the flip, and auto-fit on a resize keeps it too.
+#[test]
+fn frame_fitting_options_and_auto_fit_keep_a_flipped_pictures_flip() {
+    let (mut s, id) = square_crop();
+    edit(&mut s, id, |it| {
+        if let Content::Graphic(g) = &mut it.content {
+            g.xf = Affine::scale_non_uniform(-1.0, 1.0) * g.xf;
+        }
+    });
+    assert!(det(graphic(&s, id).1.xf) < 0.0);
+    s.execute("object.fittingOptions", &json!({"ids": [id.0], "fitting": "fillProportionally", "crop": 10})).unwrap();
+    let g = graphic(&s, id).1;
+    assert!(det(g.xf) < 0.0, "the flip is kept: {:?}", g.xf);
+    // The crop amounts widen the area: 120 pt high, 240 wide, centred.
+    close(shown(&s, id), [-70.0, -10.0, 170.0, 110.0]);
+    s.execute("object.fittingOptions", &json!({"ids": [id.0], "autoFit": true, "fitting": "fillProportionally", "crop": 0})).unwrap();
+    let box_ = s.execute("layout.frames", &json!({"ids": [id.0], "all": true})).unwrap()["frames"][0]["box"].clone();
+    let b: Vec<f64> = box_.as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+    s.execute("transform.resize", &json!({"ids": [id.0], "from": b, "to": [b[0], b[1], b[0] + 300.0, b[3]]})).unwrap();
+    let g = graphic(&s, id).1;
+    assert!(det(g.xf) < 0.0, "auto-fit keeps the flip: {:?}", g.xf);
+    // 300 × 100 frame, 2:1 picture: 300 × 150, centred.
+    close(shown(&s, id), [0.0, -25.0, 300.0, 125.0]);
+    assert_eq!(picture(&mut s, id)["covers"], json!(true));
 }

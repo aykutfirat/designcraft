@@ -606,7 +606,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Fitting",
             ["Object", "Fitting"],
             None,
-            "{mode: fillProportionally (preserves aspect ratio, covers frame, clips overflow)|fitProportionally (preserves aspect ratio, shows whole image, may leave empty space)|fitContentToFrame (stretches content to frame)|centerContent (keeps current size, positions at fitting alignment)|coverKeepingCrop (covers the frame keeping the crop: scales about the picture point at the frame's centre by the least factor, never below 1, then shifts the least distance that leaves no side bare; a covering picture is left as it is)|fitFrameToContent (resizes frame to content), axis?: both|height|width (frame-local sides Fit Frame to Content moves; default both), ids?} — locked objects and objects on locked layers are left as they are",
+            "{mode: fillProportionally (preserves aspect ratio, covers frame, clips overflow)|fitProportionally (preserves aspect ratio, shows whole image, may leave empty space)|fitContentToFrame (stretches content to frame)|centerContent (keeps current size, positions at fitting alignment)|coverKeepingCrop (covers the frame keeping the crop: scales about the picture point at the frame's centre by the least factor, never below 1, at which the picture's own shape (a turned picture's, not its bounding box) covers the frame's outline, then shifts it along its own axes the least distance that leaves nothing bare; a covering picture is left as it is)|fitFrameToContent (resizes frame to content), axis?: both|height|width (frame-local sides Fit Frame to Content moves; default both), ids?} — locked objects and objects on locked layers are left as they are; fillProportionally, fitProportionally and fitContentToFrame scale a turned picture's bounding box, as InDesign fits by the bounding box: Fill then can leave a turned picture's corners bare (layout.frames all: picture.covers says so) and fitContentToFrame shears it",
             has_selection,
             fit
         ),
@@ -615,7 +615,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Frame Fitting Options…",
             ["Object", "Fitting"],
             None,
-            "{autoFit?: bool, fitting?: none|fillProportionally|fitProportionally|fitContentToFrame|centerContent, align?: 0..8 (reference point, 4 = centre), crop?: n | [t, l, b, r] (negative adds space), ids?}",
+            "{autoFit?: bool, fitting?: none|fillProportionally|fitProportionally|fitContentToFrame|centerContent, align?: 0..8 (reference point, 4 = centre), crop?: n | [t, l, b, r] (negative adds space), ids?} — fits now and, with autoFit, again whenever the frame is resized; a turned, flipped or sheared picture keeps its orientation and its bounding box is fitted (as the Object > Fitting commands)",
             has_selection,
             fitting_options
         ),
@@ -2926,6 +2926,7 @@ fn fit(s: &mut Session, p: &Value) -> Result<Value> {
         for id in &ids {
             let Some(it) = d.item_mut(*id) else { continue };
             let r = it.inner_bounds();
+            let region = it.fit_region();
             let Content::Graphic(g) = &mut it.content else { continue };
             let (nw, nh) = g.size;
             let cur = g.xf.transform_rect_bbox(Rect::new(0.0, 0.0, nw, nh));
@@ -2939,7 +2940,7 @@ fn fit(s: &mut Session, p: &Value) -> Result<Value> {
                 continue;
             }
             if mode == "coverKeepingCrop" {
-                if let Some(xf) = g.covered_keeping_crop(r) {
+                if let Some(xf) = g.covered_keeping_crop(&region) {
                     g.xf = xf;
                 }
                 continue;
