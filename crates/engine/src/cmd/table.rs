@@ -2,9 +2,10 @@
 //! table options and cell selection.
 //!
 //! Commands target the table at the text selection (a caret in a cell or next to a table anchor),
-//! the selected cells, or an explicit `{story, table}`; `rows: [a, b]` / `cols: [a, b]` (or `row` /
-//! `col`) narrow the cell range (default: the selected cells, else the caret's cell, else the
-//! whole table).
+//! the selected cells, or an explicit `{story, table}` (`story` optional: found from the table id),
+//! which wins over the selection; `rows: [a, b]` / `cols: [a, b]` (or `row` / `col`) narrow the
+//! cell range (default: a named table's whole table, else the selected cells, else the caret's
+//! cell, else the whole table).
 
 use designcraft_compose as compose;
 use designcraft_doc::story::floor_char_boundary;
@@ -30,7 +31,7 @@ fn style_specs() -> Vec<CommandSpec> {
             "New Cell Style…",
             [],
             None,
-            "{name, fromSelection?: bool (the target cell's look), fill?, tint?, insets?: n|[t,l,b,r], vj?: top|center|bottom|justify, firstBaseline?: ascent|capHeight|leading|xHeight|fixed|emboxHeight, firstBaselineMin?: pt, stroke?: {weight?, color?, tint?, type?, gapColor?, gapTint?} (all four edges; values as table.setCell's stroke), paragraphStyle?, basedOn?: cell style name, story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection)} → {name}",
+            "{name, fromSelection?: bool (the target cell's look), fill?, tint?, insets?: n|[t,l,b,r], vj?: top|center|bottom|justify, firstBaseline?: ascent|capHeight|leading|xHeight|fixed|emboxHeight, firstBaselineMin?: pt, stroke?: {weight?, color?, tint?, type?, gapColor?, gapTint?} (all four edges; values as table.setCell's stroke), paragraphStyle?, basedOn?: cell style name, story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection; a named table (story optional) wins over the selection, its default the whole table)} → {name}",
             has_doc,
             |s, p| cell_style_create(s, p)
         ),
@@ -107,7 +108,7 @@ fn table_specs() -> Vec<CommandSpec> {
             "Convert Table to Text",
             ["Table"],
             None,
-            "{story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection)} — cells separated by tabs, rows by paragraphs",
+            "{story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection; a named table (story optional) wins over the selection, its default the whole table)} — cells separated by tabs, rows by paragraphs",
             in_table,
             convert_to_text
         ),
@@ -116,7 +117,7 @@ fn table_specs() -> Vec<CommandSpec> {
             "Insert Row",
             [],
             None,
-            "{where?: above|below, count? (1), story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection)}",
+            "{where?: above|below, count? (1), story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection; a named table (story optional) wins over the selection, its default the whole table)}",
             in_table,
             |s, p| insert_row(s, p, None)
         ),
@@ -125,7 +126,7 @@ fn table_specs() -> Vec<CommandSpec> {
             "Insert Row Above",
             ["Table", "Insert"],
             None,
-            "{count?, story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection)}",
+            "{count?, story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection; a named table (story optional) wins over the selection, its default the whole table)}",
             in_table,
             |s, p| insert_row(s, p, Some(true))
         ),
@@ -134,7 +135,7 @@ fn table_specs() -> Vec<CommandSpec> {
             "Insert Row Below",
             ["Table", "Insert"],
             None,
-            "{count?, story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection)}",
+            "{count?, story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection; a named table (story optional) wins over the selection, its default the whole table)}",
             in_table,
             |s, p| insert_row(s, p, Some(false))
         ),
@@ -143,7 +144,7 @@ fn table_specs() -> Vec<CommandSpec> {
             "Insert Column",
             [],
             None,
-            "{where?: left|right, count? (1), width?, story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection)}",
+            "{where?: left|right, count? (1), width?, story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection; a named table (story optional) wins over the selection, its default the whole table)}",
             in_table,
             |s, p| insert_col(s, p, None)
         ),
@@ -152,7 +153,7 @@ fn table_specs() -> Vec<CommandSpec> {
             "Insert Column Left",
             ["Table", "Insert"],
             None,
-            "{count?, width?, story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection)}",
+            "{count?, width?, story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection; a named table (story optional) wins over the selection, its default the whole table)}",
             in_table,
             |s, p| insert_col(s, p, Some(true))
         ),
@@ -161,7 +162,7 @@ fn table_specs() -> Vec<CommandSpec> {
             "Insert Column Right",
             ["Table", "Insert"],
             None,
-            "{count?, width?, story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection)}",
+            "{count?, width?, story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection; a named table (story optional) wins over the selection, its default the whole table)}",
             in_table,
             |s, p| insert_col(s, p, Some(false))
         ),
@@ -170,7 +171,7 @@ fn table_specs() -> Vec<CommandSpec> {
             "Delete Row",
             ["Table", "Delete"],
             None,
-            "{story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection)} — the rows of the target cells",
+            "{story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection; a named table (story optional) wins over the selection, its default the whole table)} — the rows of the target cells",
             in_table,
             delete_rows
         ),
@@ -179,7 +180,7 @@ fn table_specs() -> Vec<CommandSpec> {
             "Delete Column",
             ["Table", "Delete"],
             None,
-            "{story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection)} — the columns of the target cells",
+            "{story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection; a named table (story optional) wins over the selection, its default the whole table)} — the columns of the target cells",
             in_table,
             delete_cols
         ),
@@ -188,7 +189,7 @@ fn table_specs() -> Vec<CommandSpec> {
             "Delete Table",
             ["Table", "Delete"],
             None,
-            "{story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection)}",
+            "{story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection; a named table (story optional) wins over the selection, its default the whole table)}",
             in_table,
             delete_table
         ),
@@ -197,7 +198,7 @@ fn table_specs() -> Vec<CommandSpec> {
             "Merge Cells",
             ["Table"],
             None,
-            "{story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection)} — merge the target cell range",
+            "{story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection; a named table (story optional) wins over the selection, its default the whole table)} — merge the target cell range",
             in_table,
             merge
         ),
@@ -215,7 +216,7 @@ fn table_specs() -> Vec<CommandSpec> {
             "Convert Cell to Graphic Cell",
             ["Table", "Convert Cell Type"],
             None,
-            "{path? | base64?, name?: with base64, fit?: proportional|fill (default proportional), story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection)} — an image in the target cell (its text is kept but hidden)",
+            "{path? | base64?, name?: with base64, fit?: proportional|fill (default proportional), story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection; a named table (story optional) wins over the selection, its default the whole table)} — an image in the target cell (its text is kept but hidden)",
             in_table,
             place_graphic
         ),
@@ -224,7 +225,7 @@ fn table_specs() -> Vec<CommandSpec> {
             "Convert Cell to Text Cell",
             ["Table", "Convert Cell Type"],
             None,
-            "{story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection)} — drop the target cells' graphics",
+            "{story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection; a named table (story optional) wins over the selection, its default the whole table)} — drop the target cells' graphics",
             in_table,
             |s, p| {
                 let g = target(s, p, "table.textCell")?;
@@ -243,7 +244,7 @@ fn table_specs() -> Vec<CommandSpec> {
             "Move Row",
             [],
             None,
-            "{from?, to, story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection)} (0-based; from defaults to the target row) — like dragging a row",
+            "{from?, to, story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection; a named table (story optional) wins over the selection, its default the whole table)} (0-based; from defaults to the target row) — like dragging a row",
             in_table,
             |s, p| move_rc(s, p, true)
         ),
@@ -252,7 +253,7 @@ fn table_specs() -> Vec<CommandSpec> {
             "Move Column",
             [],
             None,
-            "{from?, to, story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection)} (0-based; from defaults to the target column)",
+            "{from?, to, story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection; a named table (story optional) wins over the selection, its default the whole table)} (0-based; from defaults to the target column)",
             in_table,
             |s, p| move_rc(s, p, false)
         ),
@@ -261,7 +262,7 @@ fn table_specs() -> Vec<CommandSpec> {
             "Sort",
             ["Table"],
             None,
-            "{column?: 0-based (default: the target cell's), descending?: bool, story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection)} — body rows by that column's text (numbers numerically)",
+            "{column?: 0-based (default: the target cell's), descending?: bool, story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection; a named table (story optional) wins over the selection, its default the whole table)} — body rows by that column's text (numbers numerically)",
             in_table,
             sort_rows
         ),
@@ -270,7 +271,7 @@ fn table_specs() -> Vec<CommandSpec> {
             "Unmerge Cells",
             ["Table"],
             None,
-            "{story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection)}",
+            "{story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection; a named table (story optional) wins over the selection, its default the whole table)}",
             in_table,
             unmerge
         ),
@@ -279,7 +280,7 @@ fn table_specs() -> Vec<CommandSpec> {
             "Split Cell Horizontally",
             ["Table"],
             None,
-            "{story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection)} — each target cell becomes two, one above the other",
+            "{story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection; a named table (story optional) wins over the selection, its default the whole table)} — each target cell becomes two, one above the other",
             in_table,
             |s, p| split(s, p, true)
         ),
@@ -288,7 +289,7 @@ fn table_specs() -> Vec<CommandSpec> {
             "Split Cell Vertically",
             ["Table"],
             None,
-            "{story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection)} — each target cell becomes two, side by side",
+            "{story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection; a named table (story optional) wins over the selection, its default the whole table)} — each target cell becomes two, side by side",
             in_table,
             |s, p| split(s, p, false)
         ),
@@ -297,7 +298,7 @@ fn table_specs() -> Vec<CommandSpec> {
             "Cell Options",
             [],
             None,
-            "{fill?: swatch, tint?: 0..1, insets?: n | [t,l,b,r], vj? | verticalJustification?: top|center|bottom|justify, firstBaseline?: ascent|capHeight|leading|xHeight|fixed|emboxHeight, firstBaselineMin?: pt, text?, stroke?: {weight?, color?: swatch, tint?: 0..1, type?: solid|dashed|dotted|thickThin|thinThick|thinThin|thickThick|thinThickThin|thickThinThick|wavy|hashed | {kind:…}, gapColor?: swatch, gapTint?: 0..1, edges?: name | [names] (all|outer|inner|top|left|bottom|right|innerHorizontal|innerVertical; default all)}, story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection)} — top/left/bottom/right are the target range's outer sides, innerHorizontal/innerVertical the lines between its rows/columns",
+            "{fill?: swatch, tint?: 0..1, insets?: n | [t,l,b,r], vj? | verticalJustification?: top|center|bottom|justify, firstBaseline?: ascent|capHeight|leading|xHeight|fixed|emboxHeight, firstBaselineMin?: pt, text?, stroke?: {weight?, color?: swatch, tint?: 0..1, type?: solid|dashed|dotted|thickThin|thinThick|thinThin|thickThick|thinThickThin|thickThinThick|wavy|hashed | {kind:…}, gapColor?: swatch, gapTint?: 0..1, edges?: name | [names] (all|outer|inner|top|left|bottom|right|innerHorizontal|innerVertical; default all)}, story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection; a named table (story optional) wins over the selection, its default the whole table)} — top/left/bottom/right are the target range's outer sides, innerHorizontal/innerVertical the lines between its rows/columns",
             in_table,
             set_cell
         ),
@@ -315,7 +316,7 @@ fn table_specs() -> Vec<CommandSpec> {
             "Row Height",
             [],
             None,
-            "{height, mode?: atLeast|exactly, story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection)}",
+            "{height, mode?: atLeast|exactly, story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection; a named table (story optional) wins over the selection, its default the whole table)}",
             in_table,
             set_row_height
         ),
@@ -333,7 +334,7 @@ fn table_specs() -> Vec<CommandSpec> {
             "Column Width",
             [],
             None,
-            "{width, story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection)}",
+            "{width, story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection; a named table (story optional) wins over the selection, its default the whole table)}",
             in_table,
             set_col_width
         ),
@@ -351,7 +352,7 @@ fn table_specs() -> Vec<CommandSpec> {
             "Distribute Columns Evenly",
             ["Table"],
             None,
-            "{story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection)}",
+            "{story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection; a named table (story optional) wins over the selection, its default the whole table)}",
             in_table,
             distribute_cols
         ),
@@ -369,7 +370,7 @@ fn table_specs() -> Vec<CommandSpec> {
             "Table Options",
             [],
             None,
-            "{direction?: leftToRight|rightToLeft, border?: {weight?, color?, tint?, type?, gapColor?, gapTint?}, spaceBefore?, spaceAfter?, headerRows?, footerRows?, repeatHeader?, repeatFooter?, altRows?: {first, firstColor, firstTint, next, nextColor, nextTint, skipFirst, skipLast} | null, altCols?: … | null, story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection)}",
+            "{direction?: leftToRight|rightToLeft, border?: {weight?, color?, tint?, type?, gapColor?, gapTint?}, spaceBefore?, spaceAfter?, headerRows?, footerRows?, repeatHeader?, repeatFooter?, altRows?: {first, firstColor, firstTint, next, nextColor, nextTint, skipFirst, skipLast} | null, altCols?: … | null, story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection; a named table (story optional) wins over the selection, its default the whole table)}",
             in_table,
             options
         ),
@@ -378,7 +379,7 @@ fn table_specs() -> Vec<CommandSpec> {
             "To Header",
             ["Table", "Convert Rows"],
             None,
-            "{story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection)} — the target rows, at the top of the table or right after its header rows",
+            "{story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection; a named table (story optional) wins over the selection, its default the whole table)} — the target rows, at the top of the table or right after its header rows",
             |s| can_convert_rows(s, RowKind::Header),
             |s, p| convert_rows(s, p, RowKind::Header)
         ),
@@ -387,7 +388,7 @@ fn table_specs() -> Vec<CommandSpec> {
             "To Body",
             ["Table", "Convert Rows"],
             None,
-            "{story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection)} — the target header rows next to the body, footer rows next to it, or both",
+            "{story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection; a named table (story optional) wins over the selection, its default the whole table)} — the target header rows next to the body, footer rows next to it, or both",
             |s| can_convert_rows(s, RowKind::Body),
             |s, p| convert_rows(s, p, RowKind::Body)
         ),
@@ -396,18 +397,18 @@ fn table_specs() -> Vec<CommandSpec> {
             "To Footer",
             ["Table", "Convert Rows"],
             None,
-            "{story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection)} — the target rows, at the bottom of the table or right before its footer rows",
+            "{story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection; a named table (story optional) wins over the selection, its default the whole table)} — the target rows, at the bottom of the table or right before its footer rows",
             |s| can_convert_rows(s, RowKind::Footer),
             |s, p| convert_rows(s, p, RowKind::Footer)
         ),
         cmd!(noundo "table.select", "Select Cells", [], None, "{story?, table?, rows?: [a,b] | row?, cols?: [a,b] | col?, what?: cell|row|column|table}", in_table_or_ids, select),
-        cmd!(noundo "table.selectTable", "Select Table", ["Table", "Select"], None, "{story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection)}", in_table, |s, p| {
+        cmd!(noundo "table.selectTable", "Select Table", ["Table", "Select"], None, "{story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection; a named table (story optional) wins over the selection, its default the whole table)}", in_table, |s, p| {
             select(s, &super::with_param(p, "what", json!("table")))
         }),
-        cmd!(noundo "table.selectRow", "Select Row", ["Table", "Select"], None, "{story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection)}", in_table, |s, p| {
+        cmd!(noundo "table.selectRow", "Select Row", ["Table", "Select"], None, "{story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection; a named table (story optional) wins over the selection, its default the whole table)}", in_table, |s, p| {
             select(s, &super::with_param(p, "what", json!("row")))
         }),
-        cmd!(noundo "table.selectColumn", "Select Column", ["Table", "Select"], None, "{story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection)}", in_table, |s, p| {
+        cmd!(noundo "table.selectColumn", "Select Column", ["Table", "Select"], None, "{story?, table?, rows?: [a, b] | row?, cols?: [a, b] | col? (the target cells; default: the selection; a named table (story optional) wins over the selection, its default the whole table)}", in_table, |s, p| {
             select(s, &super::with_param(p, "what", json!("column")))
         }),
         cmd!(noundo "table.nextCell", "Next Cell", [], None, "{}", in_cell, |s, _| step_cell(s, true)),
