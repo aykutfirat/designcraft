@@ -2941,7 +2941,7 @@ fn fit(s: &mut Session, p: &Value) -> Result<Value> {
             let m = fitting_mode(&mode)
                 .filter(|m| *m != designcraft_doc::Fitting::None)
                 .ok_or_else(|| bad("object.fit", format!("unknown mode `{mode}`")))?;
-            if let Some(xf) = g.fitted(r, m) {
+            if let Some(xf) = g.fitted_to_frame(r, m) {
                 g.xf = xf;
             }
         }

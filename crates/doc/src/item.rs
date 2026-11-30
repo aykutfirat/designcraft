@@ -898,35 +898,54 @@ impl Graphic {
     }
 
     /// The graphic transform that fits it into `frame` (the frame's inner rect) with `mode`,
-    /// honouring the crop amounts and the reference point.
+    /// honouring the crop amounts and the reference point (Frame Fitting Options applied, and
+    /// auto-fit when the frame changes).
     pub fn fitted(&self, frame: Rect, mode: Fitting) -> Option<Affine> {
+        let [t, l, b, r] = self.crop;
+        self.fit_into(Rect::new(frame.x0 - l, frame.y0 - t, frame.x1 + r, frame.y1 + b), mode)
+    }
+
+    /// The graphic transform the Object > Fitting commands give: fitted to the frame's own inner
+    /// rect `frame`, at the reference point, without the crop amounts (those are applied only by
+    /// the Frame Fitting Options and auto-fit).
+    pub fn fitted_to_frame(&self, frame: Rect, mode: Fitting) -> Option<Affine> {
+        self.fit_into(frame, mode)
+    }
+
+    /// Fits the graphic into `area` (frame inner space) by scaling its current transform: the
+    /// picture's own rotation, skew and flips are kept, and only its bounding box in the frame's
+    /// space is scaled (uniformly for the proportional modes) and placed at the reference point.
+    /// Fill gives the smallest uniform scale at which the bounding box covers `area`.
+    fn fit_into(&self, area: Rect, mode: Fitting) -> Option<Affine> {
         let (nw, nh) = self.size;
-        if nw <= 0.0 || nh <= 0.0 {
+        if nw <= 0.0 || nh <= 0.0 || area.width() <= 0.0 || area.height() <= 0.0 {
             return None;
         }
-        let [t, l, b, r] = self.crop;
-        let area = Rect::new(frame.x0 - l, frame.y0 - t, frame.x1 + r, frame.y1 + b);
-        if area.width() <= 0.0 || area.height() <= 0.0 {
+        let cur = self.xf.transform_rect_bbox(Rect::new(0.0, 0.0, nw, nh));
+        let (cw, ch) = (cur.width(), cur.height());
+        if !(cw > 1e-9 && ch > 1e-9 && cw.is_finite() && ch.is_finite()) {
             return None;
         }
         let (fx, fy) = ([0.0, 0.5, 1.0][(self.fit_align % 3) as usize], [0.0, 0.5, 1.0][(self.fit_align / 3).min(2) as usize]);
         let place = |w: f64, h: f64| (area.x0 + (area.width() - w) * fx, area.y0 + (area.height() - h) * fy);
+        // Scale the current bounding box by (sx, sy) about the frame's origin, then move its
+        // top-left corner to where the reference point puts a box of the new size.
+        let scaled = |sx: f64, sy: f64| {
+            let (x, y) = place(cw * sx, ch * sy);
+            Affine::translate((x - cur.x0 * sx, y - cur.y0 * sy)) * Affine::scale_non_uniform(sx, sy) * self.xf
+        };
         Some(match mode {
             Fitting::None => return None,
-            Fitting::FillProportionally | Fitting::FitProportionally => {
-                let k = if mode == Fitting::FillProportionally {
-                    (area.width() / nw).max(area.height() / nh)
-                } else {
-                    (area.width() / nw).min(area.height() / nh)
-                };
-                Affine::translate(place(nw * k, nh * k)) * Affine::scale(k)
+            Fitting::FillProportionally => {
+                let k = (area.width() / cw).max(area.height() / ch);
+                scaled(k, k)
             }
-            Fitting::FitContentToFrame => Affine::translate((area.x0, area.y0)) * Affine::scale_non_uniform(area.width() / nw, area.height() / nh),
-            Fitting::CenterContent => {
-                let cur = self.xf.transform_rect_bbox(Rect::new(0.0, 0.0, nw, nh));
-                let (x, y) = place(cur.width(), cur.height());
-                Affine::translate((x - cur.x0, y - cur.y0)) * self.xf
+            Fitting::FitProportionally => {
+                let k = (area.width() / cw).min(area.height() / ch);
+                scaled(k, k)
             }
+            Fitting::FitContentToFrame => scaled(area.width() / cw, area.height() / ch),
+            Fitting::CenterContent => scaled(1.0, 1.0),
         })
     }
 }
