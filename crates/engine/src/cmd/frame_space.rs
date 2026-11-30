@@ -7,8 +7,9 @@
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
+use designcraft_color::{BlendMode, Color};
 use designcraft_compose::{ComposedStory, FrameText};
-use designcraft_doc::{AutoSize, Document, Item, ItemId, SpreadRef, StoryId};
+use designcraft_doc::{AutoSize, Document, Effects, Fill, Item, ItemId, Shape, SpreadRef, StoryId};
 use designcraft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
 
@@ -21,7 +22,7 @@ const MAX_NAMES: usize = 100_000;
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(query "layout.frames", "Frame Space", [], None,
-            "{pages?: [0-based page], ids?: [frame id], sourceIds?: [IDML Self], all?: false (also graphic frames, shapes and groups: box, fill: {swatch, tint} | null, and for a placed picture picture: {bounds, frame: [w, h], bare: [top, left, bottom, right], covers, coverScale, pageBox}, in the frame's own inner space from its inner box's top-left; coverScale is the uniform factor that would just cover the box)} → {frames: [{id, sourceId?, kind, page, box, story?, storySourceId?, area, columns: [{rect, foot, bottom, inkBottom, free}], lines, empty, lastColumn, contentHeight, contentBottom, inkBottom, pageInkBottom, freeHeight, clearHeight, upright, overset, storyOverset, textEndsHere, threadIndex, threadLength, prev, next, prevSourceId?, nextSourceId?, autoSize, tables: [{table, sourceId?, rect, rows: [row], repeated: [row], first, last, keptTogether: [[first, end]], keepBroken}]}], pages: [{page, size: [w, h], textFrames, emptyFrames: [frame id], maxFree: {frame, sourceId?, freeHeight, clearHeight} | null, totalFree, textBottom}]}; page is the 0-based document page, positions are points from that page's top-left corner; every frame on the pages is measured whatever the call names, so the numbers don't depend on how a frame is named. box is the frame's outer box, area its text area (after insets), columns its text columns: foot (cut at the page's top and bottom: white off the page is no white), bottom of the text set in each, inkBottom of what prints, and the white below the ink (free); lines the lines it holds; empty: it shows nothing (no printing character, table, note or object); lastColumn the column holding its last line with ink; contentHeight the height from the area's top to the bottom of the text in that column (lines, tables, footnotes and anchored objects, empty paragraphs included), contentBottom that bottom on the page, inkBottom the bottom of its last line with ink (or table, note, object), pageInkBottom the lowest ink in page space whatever the frame's turn; freeHeight the white from inkBottom to the column's foot (the whole column when the frame shows nothing); clearHeight that white down to the top of another text frame that shows something or a placed picture that starts in it across the column (stacked frames don't count each other's text as white; shapes and lines don't cut it); upright is false for a rotated or skewed frame, whose heights are then measured in the frame's own space; overset: the story's text runs out past this frame (its last); textEndsHere: the story's last line is in this frame; prev/next the frames before and after it in its thread; autoSize the frame's Auto-Size setting (off, heightOnly, widthOnly, heightAndWidth, heightAndWidthProportionally); a table entry is the part of a table this frame shows: its body and header rows, the header rows printed again (repeated), the row runs kept together by row spans and Keep with Next Row, and keepBroken when a run kept together was parted at this part's foot. Frames on parent pages are not listed (they print with each page's text); hidden objects and those on hidden layers are left out. pages (those holding a frame named) sums each page's upright text frames by clearHeight: maxFree (the frame with the most) and totalFree, leaving out frames that show nothing and are not threaded (emptyFrames lists every frame that shows nothing); textBottom is the lowest ink of the page's text frames (pageInkBottom)",
+            "{pages?: [0-based page], ids?: [frame id], sourceIds?: [IDML Self], all?: false (also graphic frames, shapes and groups: box, fill: {swatch, tint, matchesBehind: true when the fill is the colour of what is painted directly behind the box (the paper, or a plain opaque rectangle covering it), false when not, null when that cannot be told} | null, and for a placed picture picture: {bounds, frame: [w, h], bare: [top, left, bottom, right], covers, coverScale, pageBox}, in the frame's own inner space from its inner box's top-left; coverScale is the uniform factor that would just cover the box)} → {frames: [{id, sourceId?, kind, page, box, story?, storySourceId?, area, columns: [{rect, foot, bottom, inkBottom, free}], lines, empty, lastColumn, contentHeight, contentBottom, inkBottom, pageInkBottom, freeHeight, clearHeight, upright, overset, storyOverset, textEndsHere, threadIndex, threadLength, prev, next, prevSourceId?, nextSourceId?, autoSize, tables: [{table, sourceId?, rect, rows: [row], repeated: [row], first, last, keptTogether: [[first, end]], keepBroken}]}], pages: [{page, size: [w, h], textFrames, emptyFrames: [frame id], maxFree: {frame, sourceId?, freeHeight, clearHeight} | null, totalFree, textBottom}]}; page is the 0-based document page, positions are points from that page's top-left corner; every frame on the pages is measured whatever the call names, so the numbers don't depend on how a frame is named. box is the frame's outer box, area its text area (after insets), columns its text columns: foot (cut at the page's top and bottom: white off the page is no white), bottom of the text set in each, inkBottom of what prints, and the white below the ink (free); lines the lines it holds; empty: it shows nothing (no printing character, table, note or object); lastColumn the column holding its last line with ink; contentHeight the height from the area's top to the bottom of the text in that column (lines, tables, footnotes and anchored objects, empty paragraphs included), contentBottom that bottom on the page, inkBottom the bottom of its last line with ink (or table, note, object), pageInkBottom the lowest ink in page space whatever the frame's turn; freeHeight the white from inkBottom to the column's foot (the whole column when the frame shows nothing); clearHeight that white down to the top of another text frame that shows something or a placed picture that starts in it across the column (stacked frames don't count each other's text as white; shapes and lines don't cut it); upright is false for a rotated or skewed frame, whose heights are then measured in the frame's own space; overset: the story's text runs out past this frame (its last); textEndsHere: the story's last line is in this frame; prev/next the frames before and after it in its thread; autoSize the frame's Auto-Size setting (off, heightOnly, widthOnly, heightAndWidth, heightAndWidthProportionally); a table entry is the part of a table this frame shows: its body and header rows, the header rows printed again (repeated), the row runs kept together by row spans and Keep with Next Row, and keepBroken when a run kept together was parted at this part's foot. Frames on parent pages are not listed (they print with each page's text); hidden objects and those on hidden layers are left out. pages (those holding a frame named) sums each page's upright text frames by clearHeight: maxFree (the frame with the most) and totalFree, leaving out frames that show nothing and are not threaded (emptyFrames lists every frame that shows nothing); textBottom is the lowest ink of the page's text frames (pageInkBottom)",
             has_doc, frames),
         cmd!(
             "object.applyAutoSize",
@@ -267,7 +268,7 @@ fn text_entry(d: &Document, it: &Item, sid: StoryId, cs: &ComposedStory, at: &Pl
     v
 }
 
-fn other_entry(it: &Item, at: &Placed) -> Value {
+fn other_entry(d: &Document, it: &Item, at: &Placed) -> Value {
     let kind = if it.is_group() {
         "group"
     } else if it.graphic().is_some() {
@@ -275,7 +276,7 @@ fn other_entry(it: &Item, at: &Placed) -> Value {
     } else {
         "shape"
     };
-    let mut v = json!({"id": it.id.0, "kind": kind, "page": at.page, "box": r4(at.box_), "fill": fill_json(it)});
+    let mut v = json!({"id": it.id.0, "kind": kind, "page": at.page, "box": r4(at.box_), "fill": fill_json(d, it)});
     if !it.source_id.is_empty() {
         v["sourceId"] = json!(it.source_id);
     }
@@ -285,12 +286,89 @@ fn other_entry(it: &Item, at: &Placed) -> Value {
     v
 }
 
-/// A frame's own fill: its swatch and tint (percent), or null for None.
-fn fill_json(it: &Item) -> Value {
+/// A frame's own fill: its swatch, tint (percent) and whether it is the colour of what is painted
+/// directly behind it (`matchesBehind`: null when that cannot be told), or null for None.
+fn fill_json(d: &Document, it: &Item) -> Value {
     if it.is_group() || it.fill.is_none() {
         return Value::Null;
     }
-    json!({"swatch": it.fill.swatch, "tint": round(f64::from(it.fill.tint) * 100.0)})
+    json!({"swatch": it.fill.swatch, "tint": round(f64::from(it.fill.tint) * 100.0), "matchesBehind": fill_matches_behind(d, it)})
+}
+
+/// The one colour fill `f` paints, if it paints one (not None, not a gradient).
+fn solid(d: &Document, f: &Fill) -> Option<Color> {
+    if f.is_none() || designcraft_color::swatch::resolve_gradient(&d.swatches, &f.swatch).is_some() {
+        return None;
+    }
+    d.resolve_color(&f.swatch, f.tint)
+}
+
+/// Whether top-level frame `it`'s fill paints the colour of what is drawn directly behind its box:
+/// the paper when nothing painted before it (its own layer and those below, parent items first,
+/// as pages are drawn) reaches into its box, or a plain opaque upright rectangle that covers its
+/// box whole. None when that cannot be told: a frame in a group, a gradient or blended fill, or
+/// anything else behind it (a picture, text, another shape, a part cover).
+fn fill_matches_behind(d: &Document, it: &Item) -> Option<bool> {
+    if it.blend != BlendMode::default() {
+        return None;
+    }
+    let own = solid(d, &it.fill)?;
+    let SpreadRef::Doc(si) = d.find(it.id)?.spread else { return None };
+    let sp = d.spreads.get(si)?;
+    let pos = sp.items.iter().position(|x| x.id == it.id)?;
+    let frame = it.xf.transform_rect_bbox(it.inner_bounds());
+    let pi = sp.page_at_x(frame.center().x)?;
+    let page = sp.pages.get(pi)?;
+    // What may paint before the frame: (layer rank, order, item, its move onto this page).
+    let mut behind: Vec<(usize, usize, &Item, f64)> = Vec::new();
+    if page.show_parent_items {
+        for (n, (ppi, ppage)) in d.shown_parent_pages(SpreadRef::Doc(si), pi).into_iter().enumerate() {
+            let Some(parent) = d.parents.get(ppi) else { continue };
+            let Some(ppg) = parent.pages.get(ppage) else { continue };
+            for (k, x) in parent.items.iter().enumerate() {
+                let elsewhere = parent.pages.len() > 1 && parent.page_at_x(x.bounds().center().x) != Some(ppage);
+                if !page.overridden.contains(&x.id) && !elsewhere {
+                    behind.push((d.layer_rank(x.layer), n * 1_000_000 + k, x, page.x - ppg.x));
+                }
+            }
+        }
+    }
+    const OWN: usize = 1_000_000_000;
+    for (k, x) in sp.items.iter().enumerate().take(pos) {
+        behind.push((d.layer_rank(x.layer), OWN + k, x, 0.0));
+    }
+    let me = (d.layer_rank(it.layer), OWN + pos);
+    behind.retain(|(r, o, x, _)| (*r, *o) < me && !x.hidden && d.layer(x.layer).is_some_and(|l| l.visible));
+    behind.sort_by_key(|(r, o, _, _)| (*r, *o));
+    let reach = |x: &Item, dx: f64| (Affine::translate((dx, 0.0)) * x.xf).transform_rect_bbox(x.inner_bounds());
+    let top = behind.iter().rev().find(|(_, _, x, dx)| {
+        let i = reach(x, *dx).inflate(x.stroke.extent(), x.stroke.extent()).intersect(frame);
+        i.width() > 1e-6 && i.height() > 1e-6
+    });
+    let Some(&(_, _, x, dx)) = top else {
+        return Some(d.resolve_color(designcraft_color::swatch::PAPER, 1.0).is_some_and(|p| same_colour(&own, &p)));
+    };
+    let plain = x.shape == Shape::Rectangle
+        && !x.is_group()
+        && x.graphic().is_none()
+        && x.text_frame().is_none()
+        && x.stroke.is_none()
+        && x.corners.is_none()
+        && x.opacity >= 1.0
+        && x.blend == BlendMode::default()
+        && x.effects == Effects::default()
+        && upright(&x.xf);
+    let c = reach(x, dx);
+    let eps = 1e-6;
+    if !plain || c.x0 > frame.x0 + eps || c.y0 > frame.y0 + eps || c.x1 < frame.x1 - eps || c.y1 < frame.y1 - eps {
+        return None;
+    }
+    Some(same_colour(&own, &solid(d, &x.fill)?))
+}
+
+/// Two colours that show alike (within one step of 255 per channel).
+fn same_colour(a: &Color, b: &Color) -> bool {
+    a.to_rgb().iter().zip(b.to_rgb()).all(|(p, q)| (p - q).abs() <= 1.0 / 255.0)
 }
 
 /// Where a placed picture sits against its frame, in the frame's own inner space (points from the
@@ -384,7 +462,7 @@ fn report(s: &mut Session, filter: &Filter, all: bool) -> Result<Value> {
                 let cs = s.cache.get(&doc, tf.story, None);
                 entries.push((text_entry(&doc, &it, tf.story, &cs, &at), wanted));
             }
-            None => entries.push((other_entry(&it, &at), wanted && all)),
+            None => entries.push((other_entry(&doc, &it, &at), wanted && all)),
         }
     }
     let mut values: Vec<Value> = entries.iter().map(|(e, _)| e.clone()).collect();

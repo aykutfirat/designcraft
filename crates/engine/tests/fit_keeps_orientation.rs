@@ -130,11 +130,11 @@ fn layout_frames_reads_a_frames_fill_and_where_its_picture_sits() {
     );
     assert!((p["coverScale"].as_f64().unwrap() - 100.0 / 72.0).abs() < 1e-5, "{e}");
     edit(&mut s, id, |it| {
-        it.fill = designcraft_doc::Fill { tint: 0.5, ..designcraft_doc::Fill::swatch("Paper") };
+        it.fill = designcraft_doc::Fill { tint: 0.5, ..designcraft_doc::Fill::swatch("[Paper]") };
     });
     fit(&mut s, id, "fillProportionally");
     let e = entry(&mut s);
-    assert_eq!(e["fill"], json!({"swatch": "Paper", "tint": 50.0}), "{e}");
+    assert_eq!(e["fill"], json!({"swatch": "[Paper]", "tint": 50.0, "matchesBehind": true}), "{e}");
     let p = &e["picture"];
     assert_eq!(
         (p["bare"].clone(), p["covers"].clone(), p["coverScale"].clone(), p["pageBox"].clone()),
