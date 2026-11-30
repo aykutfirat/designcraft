@@ -21,7 +21,7 @@ const MAX_NAMES: usize = 100_000;
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(query "layout.frames", "Frame Space", [], None,
-            "{pages?: [0-based page], ids?: [frame id], sourceIds?: [IDML Self], all?: false (also graphic frames, shapes and groups: box only)} → {frames: [{id, sourceId?, kind, page, box, story?, storySourceId?, area, columns: [{rect, foot, bottom, inkBottom, free}], lines, empty, lastColumn, contentHeight, contentBottom, inkBottom, pageInkBottom, freeHeight, clearHeight, upright, overset, storyOverset, textEndsHere, threadIndex, threadLength, prev, next, prevSourceId?, nextSourceId?, autoSize, tables: [{table, sourceId?, rect, rows: [row], repeated: [row], first, last, keptTogether: [[first, end]], keepBroken}]}], pages: [{page, size: [w, h], textFrames, emptyFrames: [frame id], maxFree: {frame, sourceId?, freeHeight, clearHeight} | null, totalFree, textBottom}]}; page is the 0-based document page, positions are points from that page's top-left corner; every frame on the pages is measured whatever the call names, so the numbers don't depend on how a frame is named. box is the frame's outer box, area its text area (after insets), columns its text columns: foot (cut at the page's top and bottom: white off the page is no white), bottom of the text set in each, inkBottom of what prints, and the white below the ink (free); lines the lines it holds; empty: it shows nothing (no printing character, table, note or object); lastColumn the column holding its last line with ink; contentHeight the height from the area's top to the bottom of the text in that column (lines, tables, footnotes and anchored objects, empty paragraphs included), contentBottom that bottom on the page, inkBottom the bottom of its last line with ink (or table, note, object), pageInkBottom the lowest ink in page space whatever the frame's turn; freeHeight the white from inkBottom to the column's foot (the whole column when the frame shows nothing); clearHeight that white down to the top of another text frame that shows something or a placed picture that starts in it across the column (stacked frames don't count each other's text as white; shapes and lines don't cut it); upright is false for a rotated or skewed frame, whose heights are then measured in the frame's own space; overset: the story's text runs out past this frame (its last); textEndsHere: the story's last line is in this frame; prev/next the frames before and after it in its thread; autoSize the frame's Auto-Size setting (off, heightOnly, widthOnly, heightAndWidth, heightAndWidthProportionally); a table entry is the part of a table this frame shows: its body and header rows, the header rows printed again (repeated), the row runs kept together by row spans and Keep with Next Row, and keepBroken when a run kept together was parted at this part's foot. Frames on parent pages are not listed (they print with each page's text); hidden objects and those on hidden layers are left out. pages (those holding a frame named) sums each page's upright text frames by clearHeight: maxFree (the frame with the most) and totalFree, leaving out frames that show nothing and are not threaded (emptyFrames lists every frame that shows nothing); textBottom is the lowest ink of the page's text frames (pageInkBottom)",
+            "{pages?: [0-based page], ids?: [frame id], sourceIds?: [IDML Self], all?: false (also graphic frames, shapes and groups: box, fill: {swatch, tint} | null, and for a placed picture picture: {bounds, frame: [w, h], bare: [top, left, bottom, right], covers, coverScale, pageBox}, in the frame's own inner space from its inner box's top-left; coverScale is the uniform factor that would just cover the box)} → {frames: [{id, sourceId?, kind, page, box, story?, storySourceId?, area, columns: [{rect, foot, bottom, inkBottom, free}], lines, empty, lastColumn, contentHeight, contentBottom, inkBottom, pageInkBottom, freeHeight, clearHeight, upright, overset, storyOverset, textEndsHere, threadIndex, threadLength, prev, next, prevSourceId?, nextSourceId?, autoSize, tables: [{table, sourceId?, rect, rows: [row], repeated: [row], first, last, keptTogether: [[first, end]], keepBroken}]}], pages: [{page, size: [w, h], textFrames, emptyFrames: [frame id], maxFree: {frame, sourceId?, freeHeight, clearHeight} | null, totalFree, textBottom}]}; page is the 0-based document page, positions are points from that page's top-left corner; every frame on the pages is measured whatever the call names, so the numbers don't depend on how a frame is named. box is the frame's outer box, area its text area (after insets), columns its text columns: foot (cut at the page's top and bottom: white off the page is no white), bottom of the text set in each, inkBottom of what prints, and the white below the ink (free); lines the lines it holds; empty: it shows nothing (no printing character, table, note or object); lastColumn the column holding its last line with ink; contentHeight the height from the area's top to the bottom of the text in that column (lines, tables, footnotes and anchored objects, empty paragraphs included), contentBottom that bottom on the page, inkBottom the bottom of its last line with ink (or table, note, object), pageInkBottom the lowest ink in page space whatever the frame's turn; freeHeight the white from inkBottom to the column's foot (the whole column when the frame shows nothing); clearHeight that white down to the top of another text frame that shows something or a placed picture that starts in it across the column (stacked frames don't count each other's text as white; shapes and lines don't cut it); upright is false for a rotated or skewed frame, whose heights are then measured in the frame's own space; overset: the story's text runs out past this frame (its last); textEndsHere: the story's last line is in this frame; prev/next the frames before and after it in its thread; autoSize the frame's Auto-Size setting (off, heightOnly, widthOnly, heightAndWidth, heightAndWidthProportionally); a table entry is the part of a table this frame shows: its body and header rows, the header rows printed again (repeated), the row runs kept together by row spans and Keep with Next Row, and keepBroken when a run kept together was parted at this part's foot. Frames on parent pages are not listed (they print with each page's text); hidden objects and those on hidden layers are left out. pages (those holding a frame named) sums each page's upright text frames by clearHeight: maxFree (the frame with the most) and totalFree, leaving out frames that show nothing and are not threaded (emptyFrames lists every frame that shows nothing); textBottom is the lowest ink of the page's text frames (pageInkBottom)",
             has_doc, frames),
         cmd!(
             "object.applyAutoSize",
@@ -275,11 +275,44 @@ fn other_entry(it: &Item, at: &Placed) -> Value {
     } else {
         "shape"
     };
-    let mut v = json!({"id": it.id.0, "kind": kind, "page": at.page, "box": r4(at.box_)});
+    let mut v = json!({"id": it.id.0, "kind": kind, "page": at.page, "box": r4(at.box_), "fill": fill_json(it)});
     if !it.source_id.is_empty() {
         v["sourceId"] = json!(it.source_id);
     }
+    if let Some(g) = it.graphic() {
+        v["picture"] = picture_json(g, it.inner_bounds(), at);
+    }
     v
+}
+
+/// A frame's own fill: its swatch and tint (percent), or null for None.
+fn fill_json(it: &Item) -> Value {
+    if it.is_group() || it.fill.is_none() {
+        return Value::Null;
+    }
+    json!({"swatch": it.fill.swatch, "tint": round(f64::from(it.fill.tint) * 100.0)})
+}
+
+/// Where a placed picture sits against its frame, in the frame's own inner space (points from the
+/// inner box's top-left, whatever the frame's turn): the picture's bounding box, the frame's inner
+/// size, the bare strip it leaves on each side, whether it covers the box, and `coverScale`, the
+/// uniform factor that would make it just cover the box (above 1: it leaves something bare;
+/// below 1: it is larger than covering needs); `pageBox` is the part shown, in page space.
+fn picture_json(g: &designcraft_doc::Graphic, inner: Rect, at: &Placed) -> Value {
+    let b = g.xf.transform_rect_bbox(Rect::new(0.0, 0.0, g.size.0, g.size.1));
+    let rel = Rect::new(b.x0 - inner.x0, b.y0 - inner.y0, b.x1 - inner.x0, b.y1 - inner.y0);
+    let (w, h) = (inner.width(), inner.height());
+    let bare = [rel.y0.max(0.0).min(h), rel.x0.max(0.0).min(w), (h - rel.y1).max(0.0).min(h), (w - rel.x1).max(0.0).min(w)];
+    let cover = if b.width() > 1e-9 && b.height() > 1e-9 { Some((w / b.width()).max(h / b.height())) } else { None };
+    let shown = g.shown_bounds(inner).map(|r| r4(at.xf.transform_rect_bbox(r)));
+    json!({
+        "bounds": r4(rel),
+        "frame": [round(w), round(h)],
+        "bare": bare.map(round),
+        "covers": bare.iter().all(|v| *v < 0.01),
+        "coverScale": cover.map(|c| (c * 1e6).round() / 1e6),
+        "pageBox": shown,
+    })
 }
 
 /// Which frames a call names: by page, engine id and IDML `Self` (any of them; none names all).

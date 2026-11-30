@@ -115,3 +115,30 @@ fn a_picture_already_filling_does_not_move_and_crop_amounts_are_not_applied() {
     assert!(xf.as_coeffs().iter().zip(again).all(|(a, b)| (a - b).abs() < 1e-9), "{xf:?} -> {again:?}");
 }
 
+#[test]
+fn layout_frames_reads_a_frames_fill_and_where_its_picture_sits() {
+    let (mut s, id) = square_crop();
+    let entry = |s: &mut Session| s.execute("layout.frames", &json!({"ids": [id.0], "all": true})).unwrap()["frames"][0].clone();
+    let e = entry(&mut s);
+    assert_eq!(e["fill"], json!(null), "{e}");
+    let p = &e["picture"];
+    // The 144 × 72 picture in a 100 × 100 frame: 28 pt bare at the bottom.
+    assert_eq!(
+        (p["bounds"].clone(), p["frame"].clone(), p["bare"].clone(), p["covers"].clone()),
+        (json!([0.0, 0.0, 144.0, 72.0]), json!([100.0, 100.0]), json!([0.0, 0.0, 28.0, 0.0]), json!(false)),
+        "{e}"
+    );
+    assert!((p["coverScale"].as_f64().unwrap() - 100.0 / 72.0).abs() < 1e-5, "{e}");
+    edit(&mut s, id, |it| {
+        it.fill = designcraft_doc::Fill { tint: 0.5, ..designcraft_doc::Fill::swatch("Paper") };
+    });
+    fit(&mut s, id, "fillProportionally");
+    let e = entry(&mut s);
+    assert_eq!(e["fill"], json!({"swatch": "Paper", "tint": 50.0}), "{e}");
+    let p = &e["picture"];
+    assert_eq!(
+        (p["bare"].clone(), p["covers"].clone(), p["coverScale"].clone(), p["pageBox"].clone()),
+        (json!([0.0, 0.0, 0.0, 0.0]), json!(true), json!(1.0), e["box"].clone()),
+        "{e}"
+    );
+}
