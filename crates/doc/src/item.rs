@@ -912,6 +912,37 @@ impl Graphic {
         self.fit_into(frame, mode)
     }
 
+    /// The graphic transform that covers `frame` (the frame's inner rect) while keeping the crop:
+    /// the picture is scaled about the point of it now at the frame's centre, by the smallest
+    /// factor (never below 1) at which its bounding box is as large as the frame both ways, then
+    /// moved by the least distance that leaves no side bare. Rotation and flips are kept; a
+    /// picture that already covers the frame is returned unchanged.
+    pub fn covered_keeping_crop(&self, frame: Rect) -> Option<Affine> {
+        let (nw, nh) = self.size;
+        if nw <= 0.0 || nh <= 0.0 || frame.width() <= 0.0 || frame.height() <= 0.0 {
+            return None;
+        }
+        let cur = self.xf.transform_rect_bbox(Rect::new(0.0, 0.0, nw, nh));
+        if !(cur.width() > 1e-9 && cur.height() > 1e-9 && cur.width().is_finite() && cur.height().is_finite()) {
+            return None;
+        }
+        let k = (frame.width() / cur.width()).max(frame.height() / cur.height()).max(1.0);
+        let c = frame.center();
+        let about = Affine::translate((c.x, c.y)) * Affine::scale(k) * Affine::translate((-c.x, -c.y));
+        let b = about.transform_rect_bbox(cur);
+        let least = |lo: f64, hi: f64, f0: f64, f1: f64| {
+            if lo > f0 {
+                f0 - lo
+            } else if hi < f1 {
+                f1 - hi
+            } else {
+                0.0
+            }
+        };
+        let t = (least(b.x0, b.x1, frame.x0, frame.x1), least(b.y0, b.y1, frame.y0, frame.y1));
+        Some(Affine::translate(t) * about * self.xf)
+    }
+
     /// Fits the graphic into `area` (frame inner space) by scaling its current transform: the
     /// picture's own rotation, skew and flips are kept, and only its bounding box in the frame's
     /// space is scaled (uniformly for the proportional modes) and placed at the reference point.

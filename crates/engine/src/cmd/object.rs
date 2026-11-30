@@ -606,7 +606,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Fitting",
             ["Object", "Fitting"],
             None,
-            "{mode: fillProportionally (preserves aspect ratio, covers frame, clips overflow)|fitProportionally (preserves aspect ratio, shows whole image, may leave empty space)|fitContentToFrame (stretches content to frame)|centerContent (keeps current size, positions at fitting alignment)|fitFrameToContent (resizes frame to content), axis?: both|height|width (frame-local sides Fit Frame to Content moves; default both), ids?} — locked objects and objects on locked layers are left as they are",
+            "{mode: fillProportionally (preserves aspect ratio, covers frame, clips overflow)|fitProportionally (preserves aspect ratio, shows whole image, may leave empty space)|fitContentToFrame (stretches content to frame)|centerContent (keeps current size, positions at fitting alignment)|coverKeepingCrop (covers the frame keeping the crop: scales about the picture point at the frame's centre by the least factor, never below 1, then shifts the least distance that leaves no side bare; a covering picture is left as it is)|fitFrameToContent (resizes frame to content), axis?: both|height|width (frame-local sides Fit Frame to Content moves; default both), ids?} — locked objects and objects on locked layers are left as they are",
             has_selection,
             fit
         ),
@@ -2936,6 +2936,12 @@ fn fit(s: &mut Session, p: &Value) -> Result<Value> {
                     if width { cur.x1 } else { r.x1 },
                     if height { cur.y1 } else { r.y1 },
                 ));
+                continue;
+            }
+            if mode == "coverKeepingCrop" {
+                if let Some(xf) = g.covered_keeping_crop(r) {
+                    g.xf = xf;
+                }
                 continue;
             }
             let m = fitting_mode(&mode)

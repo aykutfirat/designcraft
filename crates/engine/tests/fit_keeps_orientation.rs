@@ -142,3 +142,88 @@ fn layout_frames_reads_a_frames_fill_and_where_its_picture_sits() {
         "{e}"
     );
 }
+
+/// The picture's bounding box set to `b` (frame inner space, from the inner rect's top-left),
+/// keeping its orientation.
+fn place_at(s: &mut Session, id: ItemId, b: [f64; 4]) {
+    edit(s, id, |it| {
+        let r = it.inner_bounds();
+        if let Content::Graphic(g) = &mut it.content {
+            let cur = g.xf.transform_rect_bbox(Rect::new(0.0, 0.0, g.size.0, g.size.1));
+            let (sx, sy) = ((b[2] - b[0]) / cur.width(), (b[3] - b[1]) / cur.height());
+            g.xf = Affine::translate((r.x0 + b[0] - cur.x0 * sx, r.y0 + b[1] - cur.y0 * sy)) * Affine::scale_non_uniform(sx, sy) * g.xf;
+        }
+    });
+}
+
+#[test]
+fn cover_keeping_crop_scales_about_the_frame_centre_by_the_least_factor() {
+    // Plain: the 144 × 72 picture at the top-left of a 100 pt square, 28 pt bare at the bottom.
+    // Scaled by 100/72 about (50, 50): x -19.4..180.6, y -19.4..80.6, then 19.4 down.
+    let (mut s, id) = square_crop();
+    fit(&mut s, id, "coverKeepingCrop");
+    let k = 100.0 / 72.0;
+    let x0 = 50.0 - 50.0 * k;
+    close(shown(&s, id), [x0, 0.0, x0 + 144.0 * k, 100.0]);
+
+    // A rotated frame: the same, in the frame's own space.
+    let (mut s, id) = square_crop();
+    edit(&mut s, id, |it| it.xf = Affine::translate((300.0, 300.0)) * Affine::rotate(0.5) * it.xf);
+    fit(&mut s, id, "coverKeepingCrop");
+    close(shown(&s, id), [x0, 0.0, x0 + 144.0 * k, 100.0]);
+}
+
+#[test]
+fn cover_keeping_crop_keeps_a_flipped_or_rotated_pictures_orientation() {
+    for turn in [Affine::scale_non_uniform(1.0, -1.0), Affine::rotate(std::f64::consts::PI)] {
+        let (mut s, id) = square_crop();
+        edit(&mut s, id, |it| {
+            if let Content::Graphic(g) = &mut it.content {
+                g.xf = turn * g.xf;
+            }
+        });
+        place_at(&mut s, id, [-10.0, 5.0, 134.0, 77.0]);
+        let before = graphic(&s, id).1.xf.as_coeffs();
+        fit(&mut s, id, "coverKeepingCrop");
+        let after = graphic(&s, id).1.xf.as_coeffs();
+        let k = after[0].hypot(after[1]) / before[0].hypot(before[1]);
+        assert!((k - 100.0 / 72.0).abs() < 1e-9, "{turn:?}: {k}");
+        for i in 0..4 {
+            assert!((after[i] - before[i] * k).abs() < 1e-9, "{turn:?}: {before:?} -> {after:?}");
+        }
+        let b = shown(&s, id);
+        assert!(b[0] <= 1e-9 && b[1] <= 1e-9 && b[2] >= 100.0 - 1e-9 && b[3] >= 100.0 - 1e-9, "{turn:?}: {b:?}");
+    }
+}
+
+#[test]
+fn cover_keeping_crop_leaves_a_covering_picture_as_it_is() {
+    let (mut s, id) = square_crop();
+    // Covers with room to spare, off-centre: nothing changes (no shrinking, no re-centring).
+    place_at(&mut s, id, [-80.0, -30.0, 208.0, 114.0]);
+    let xf = graphic(&s, id).1.xf;
+    fit(&mut s, id, "coverKeepingCrop");
+    let again = graphic(&s, id).1.xf.as_coeffs();
+    assert!(xf.as_coeffs().iter().zip(again).all(|(a, b)| (a - b).abs() < 1e-9), "{xf:?} -> {again:?}");
+}
+
+#[test]
+fn cover_keeping_crop_keeps_an_off_centre_crop_where_fill_would_re_centre_it() {
+    // A designer's crop: the picture runs 60 pt past the frame's right side and 5 pt past its
+    // left; it is 4 pt short at the top and 2 pt past the bottom: scaled to 100 pt high about the
+    // frame's centre it is still 3 pt short at the top, which the least shift closes.
+    let (mut s, id) = square_crop();
+    place_at(&mut s, id, [-5.0, 4.0, 160.0, 102.0]);
+    fit(&mut s, id, "coverKeepingCrop");
+    let b = shown(&s, id);
+    // Height 98 -> 100: k = 100/98 about (50, 50); x -6.1..162.2, y 3.06..103.06, then up 3.06.
+    let k = 100.0 / 98.0;
+    let want = [50.0 - 55.0 * k, 0.0, 50.0 + 110.0 * k, 100.0];
+    close(b, want);
+    // Fill puts the same picture's centre at the frame's centre instead.
+    let (mut s, id) = square_crop();
+    place_at(&mut s, id, [-5.0, 4.0, 160.0, 102.0]);
+    fit(&mut s, id, "fillProportionally");
+    let f = shown(&s, id);
+    assert!(((f[0] + f[2]) / 2.0 - 50.0).abs() < 1e-9 && ((b[0] + b[2]) / 2.0 - 50.0).abs() > 20.0, "{f:?} {b:?}");
+}
