@@ -429,7 +429,7 @@ fn in_table(s: &Session) -> std::result::Result<(), String> {
     {
         return Ok(());
     }
-    Err("place the insertion point in a table".into())
+    Err(super::NOT_IN_TABLE.into())
 }
 
 fn in_table_or_ids(s: &Session) -> std::result::Result<(), String> {

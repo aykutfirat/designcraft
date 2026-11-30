@@ -137,6 +137,18 @@ pub const CANT_GROUP_SELECTION: &str = "select two or more objects on one spread
 pub(crate) fn selection_reason(reason: &str) -> bool {
     reason == NOTHING_SELECTED || reason == CANT_GROUP_SELECTION
 }
+/// Why a table command is disabled with no table selected. A call that names its table
+/// (`{story?, table}`, for a command whose params document `table`) still runs: see [`names_table`].
+pub const NOT_IN_TABLE: &str = "place the insertion point in a table";
+
+/// Whether a call to a table command names its table with a `table` id, for a command whose
+/// params document `table`, so it runs without a selection in a table (the command finds and
+/// checks that table).
+pub(crate) fn names_table(spec: &CommandSpec, reason: &str, p: &Value) -> bool {
+    reason == NOT_IN_TABLE
+        && spec.params.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == "table")
+        && p.get("table").and_then(Value::as_u64).is_some()
+}
 pub fn has_selection(s: &Session) -> std::result::Result<(), String> {
     has_doc(s)?;
     if s.active().is_some_and(|d| !d.selection.items.is_empty()) { Ok(()) } else { Err(NOTHING_SELECTED.into()) }

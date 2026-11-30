@@ -548,7 +548,14 @@ impl Session {
             // A command that takes `ids` acts on the objects the call names, so the selection
             // doesn't matter: with a text caret, nothing selected, or a selection the command
             // can't act on, `{"ids": [5]}` still runs.
-            let named = if cmd::selection_reason(&e) { cmd::named_targets(spec, params) } else { None };
+            // A table command names its table instead (`{story?, table}`); it checks that itself.
+            let named = if cmd::selection_reason(&e) {
+                cmd::named_targets(spec, params)
+            } else if cmd::names_table(spec, &e, params) {
+                Some(Vec::new())
+            } else {
+                None
+            };
             let Some(ids) = named else { return Err(EngineError::Disabled(id.into(), e)) };
             let st = self.doc()?;
             if let Some(gone) = ids.iter().find(|i| st.doc.item(**i).is_none()) {
