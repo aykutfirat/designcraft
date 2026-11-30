@@ -63,7 +63,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rotate",
             ["Object", "Transform"],
             None,
-            "{angle (degrees, CCW), ref?: 0..8 (reference point of the selection bounds, default 4: centre), ids?}",
+            "{angle (degrees, CCW), ref?: 0..8 (reference point of the selection bounds, default 4: centre), ids?, content?: bool (act on the placed graphic inside each frame about its own bounds; the frame stays. Default: whether the selection is content, when no ids are given)}",
             has_selection,
             transform_rotate
         ),
@@ -107,7 +107,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Shear",
             ["Object", "Transform"],
             None,
-            "{angle (degrees), ref?: 0..8 (reference point of the selection bounds, default 4: centre), ids?}",
+            "{angle (degrees), ref?: 0..8 (reference point of the selection bounds, default 4: centre), ids?, content?: bool (act on the placed graphic inside each frame about its own bounds; the frame stays. Default: whether the selection is content, when no ids are given)}",
             has_selection,
             |s, p| {
                 let a = f64_or(p, "angle", 0.0).clamp(-85.0, 85.0).to_radians().tan();
@@ -128,7 +128,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Flip",
             ["Object", "Transform"],
             None,
-            "{axis: horizontal|vertical, ref?: 0..8 (reference point of the selection bounds, default 4: centre), ids?}",
+            "{axis: horizontal|vertical, ref?: 0..8 (reference point of the selection bounds, default 4: centre), ids?, content?: bool (flip the placed graphic inside each frame about its own bounds; the frame stays. Default: whether the selection is content, when no ids are given)}",
             has_selection,
             |s, p| {
                 let h = str_param(p, "axis") != Some("vertical");
@@ -606,7 +606,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Fitting",
             ["Object", "Fitting"],
             None,
-            "{mode: fillProportionally (preserves aspect ratio, covers frame, clips overflow)|fitProportionally (preserves aspect ratio, shows whole image, may leave empty space)|fitContentToFrame (stretches content to frame)|centerContent (keeps current size, positions at fitting alignment)|coverKeepingCrop (covers the frame keeping the crop: scales about the picture point at the frame's centre by the least factor, never below 1, at which the picture's own shape (a turned picture's, not its bounding box) covers the frame's outline, then shifts it along its own axes the least distance that leaves nothing bare; a covering picture is left as it is)|fitFrameToContent (resizes frame to content), axis?: both|height|width (frame-local sides Fit Frame to Content moves; default both), ids?} — locked objects and objects on locked layers are left as they are; fillProportionally, fitProportionally and fitContentToFrame scale a turned picture's bounding box, as InDesign fits by the bounding box: Fill then can leave a turned picture's corners bare (layout.frames all: picture.covers says so) and fitContentToFrame shears it",
+            "{mode: fillProportionally (preserves aspect ratio, covers frame, clips overflow)|fitProportionally (preserves aspect ratio, shows whole image, may leave empty space)|fitContentToFrame (stretches content to frame)|centerContent (keeps current size, positions at fitting alignment)|coverKeepingCrop (covers the frame keeping the crop: scales about the picture point at the frame's centre by the least factor, never below 1, at which the picture's own shape (a turned picture's, not its bounding box) covers the frame's outline, then shifts it along its own axes the least distance that leaves nothing bare; a covering picture is left as it is)|fitFrameToContent (resizes frame to content), axis?: both|height|width (frame-local sides Fit Frame to Content moves; default both), ids?} — locked objects and objects on locked layers are left as they are; fillProportionally, fitProportionally and fitContentToFrame scale a turned picture's bounding box, as InDesign is believed to fit (not checked against InDesign): Fill then can leave a turned picture's corners bare (layout.frames all: picture.covers says so) and fitContentToFrame shears it",
             has_selection,
             fit
         ),
@@ -1491,10 +1491,33 @@ fn clear_transformations(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
-/// Apply `a` to the targets about the `ref` point (0..8, default the centre) of their combined bounds.
+/// Apply `a` to the targets about the `ref` point (0..8, default the centre) of their combined
+/// bounds. In content mode (Direct Selection, or `content`) it is applied to the placed graphic in
+/// each unlocked frame, about the point of the graphics' combined bounds; the frames stay.
 fn apply_about_ref(s: &mut Session, p: &Value, a: Affine) -> Result<Value> {
     let ids = targets(s, p)?;
     let rf = p.get("ref").and_then(Value::as_u64).unwrap_or(4).min(8) as usize;
+    if content_mode(s, p)? {
+        // Each graphic's bounding box in its frame's container space.
+        let shown = |it: &Item| it.graphic().map(|g| (it.xf * g.xf).transform_rect_bbox(Rect::new(0.0, 0.0, g.size.0, g.size.1)));
+        let d = &s.doc()?.doc;
+        let Some(b) = ids.iter().filter_map(|i| d.item(*i)).filter(|it| !it.locked).filter_map(shown).reduce(|a, b| a.union(b)) else {
+            return Err(bad("transform", "no placed graphic to transform in an unlocked frame"));
+        };
+        let c = designcraft_geom::reference_point(b, rf);
+        let m = Affine::translate(c.to_vec2()) * a * Affine::translate(-c.to_vec2());
+        return s.edit(|d, _| {
+            for id in &ids {
+                if let Some(it) = d.item_mut(*id).filter(|it| !it.locked) {
+                    let frame = it.xf;
+                    if let Content::Graphic(g) = &mut it.content {
+                        g.xf = frame.inverse() * m * frame * g.xf;
+                    }
+                }
+            }
+            ok()
+        });
+    }
     s.edit(|d, _| {
         let c = designcraft_geom::reference_point(union_bounds(d, &ids), rf);
         let m = Affine::translate(c.to_vec2()) * a * Affine::translate(-c.to_vec2());

@@ -338,6 +338,35 @@ fn an_ellipse_frame_is_covered_when_its_ellipse_is() {
     assert!((p["coverScale"].as_f64().unwrap() - 1.0).abs() < 1e-3, "{p}");
 }
 
+/// The measure of a curved frame errs towards bare: after Cover Keeping Crop the true ellipse,
+/// sampled densely from its equation, lies wholly on the picture (no tolerance beyond rounding).
+#[test]
+fn cover_keeping_crop_covers_the_true_ellipse_not_its_flattened_outline() {
+    for (w, deg) in [(100.0, -3.5), (160.0, -3.5), (100.0, 30.0)] {
+        let (mut s, id) = square_crop();
+        s.execute("transform.resize", &json!({"ids": [id.0], "from": [0, 0, 100, 100], "to": [0, 0, w, 90.0]})).unwrap();
+        edit(&mut s, id, |it| {
+            it.path = designcraft_geom::shapes::ellipse(it.inner_bounds());
+            it.shape = designcraft_doc::Shape::Oval;
+        });
+        turn_picture(&mut s, id, f64::to_radians(deg));
+        fit(&mut s, id, "fillProportionally");
+        fit(&mut s, id, "coverKeepingCrop");
+        let (r, g) = graphic(&s, id);
+        let inv = g.xf.inverse();
+        let (c, a, b) = (r.center(), r.width() / 2.0, r.height() / 2.0);
+        let worst = (0..20000)
+            .map(|i| {
+                let t = std::f64::consts::TAU * f64::from(i) / 20000.0;
+                let q = inv * Point::new(c.x + a * t.cos(), c.y + b * t.sin());
+                (-q.x).max(-q.y).max(q.x - g.size.0).max(q.y - g.size.1)
+            })
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert!(worst <= 1e-9, "{w} wide at {deg}°: the true ellipse leaves the picture by {worst} px");
+        assert_eq!(picture(&mut s, id)["covers"], json!(true));
+    }
+}
+
 #[test]
 fn fit_content_to_frame_shears_a_turned_picture_to_the_frame() {
     // Fit Content to Frame scales the turned picture's bounding box to the frame's width and
@@ -388,4 +417,35 @@ fn frame_fitting_options_and_auto_fit_keep_a_flipped_pictures_flip() {
     // 300 × 100 frame, 2:1 picture: 300 × 150, centred.
     close(shown(&s, id), [0.0, -25.0, 300.0, 125.0]);
     assert_eq!(picture(&mut s, id)["covers"], json!(true));
+}
+
+/// With the picture selected (Direct Selection), Flip, Rotate and Shear act on the picture
+/// inside its frame about the picture's own reference point; the frame stays as it is.
+#[test]
+fn flip_rotate_and_shear_with_the_content_selected_turn_the_picture_not_the_frame() {
+    for (cmd, params) in
+        [("transform.flip", json!({"axis": "horizontal"})), ("transform.rotate", json!({"angle": 30})), ("transform.shear", json!({"angle": 20}))]
+    {
+        let (mut s, id) = square_crop();
+        let frame = s.doc().unwrap().doc.item(id).unwrap().xf;
+        let (r, g0) = graphic(&s, id);
+        let centre = g0.xf * Point::new(g0.size.0 / 2.0, g0.size.1 / 2.0);
+        s.execute("selection.set", &json!({"ids": [id.0], "content": true})).unwrap();
+        s.execute(cmd, &params).unwrap();
+        let it = s.doc().unwrap().doc.item(id).unwrap().clone();
+        assert_eq!(it.xf, frame, "{cmd}: the frame is not transformed");
+        assert_eq!(it.inner_bounds(), r, "{cmd}: the frame's path is not changed");
+        let g = graphic(&s, id).1;
+        assert_ne!(g.xf, g0.xf, "{cmd}: the picture is transformed");
+        let c = g.xf * Point::new(g.size.0 / 2.0, g.size.1 / 2.0);
+        assert!((c - centre).hypot() < 1e-9, "{cmd}: about the picture's centre: {c:?} vs {centre:?}");
+        if cmd == "transform.flip" {
+            assert!(det(g.xf) < 0.0, "the picture is flipped");
+        }
+    }
+    // Named ids still mean the frames.
+    let (mut s, id) = square_crop();
+    let frame = s.doc().unwrap().doc.item(id).unwrap().xf;
+    s.execute("transform.flip", &json!({"axis": "horizontal", "ids": [id.0]})).unwrap();
+    assert_ne!(s.doc().unwrap().doc.item(id).unwrap().xf, frame);
 }

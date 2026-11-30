@@ -1094,10 +1094,38 @@ fn hull(mut pts: Vec<Point>) -> Vec<Point> {
     out
 }
 
+/// The convex polygon `poly` with every side moved outward by `d` (its corners where the moved
+/// sides meet). Fewer than three points: unchanged.
+fn grown(poly: &[Point], d: f64) -> Vec<Point> {
+    let n = poly.len();
+    if n < 3 {
+        return poly.to_vec();
+    }
+    let area: f64 = (0..n).map(|i| poly[i].x * poly[(i + 1) % n].y - poly[(i + 1) % n].x * poly[i].y).sum();
+    let side = if area >= 0.0 { 1.0 } else { -1.0 };
+    let normal = |a: Point, b: Point| {
+        let (dx, dy) = (b.x - a.x, b.y - a.y);
+        let len = dx.hypot(dy);
+        if len <= 1e-12 { (0.0, 0.0) } else { (side * dy / len, -side * dx / len) }
+    };
+    (0..n)
+        .map(|i| {
+            let (p, prev, next) = (poly[i], poly[(i + n - 1) % n], poly[(i + 1) % n]);
+            let (a, b) = (normal(prev, p), normal(p, next));
+            let k = 1.0 + a.0 * b.0 + a.1 * b.1;
+            if k <= 1e-9 {
+                return p;
+            }
+            Point::new(p.x + d * (a.0 + b.0) / k, p.y + d * (a.1 + b.1) / k)
+        })
+        .collect()
+}
+
 /// The deepest bare gaps of the convex `region` that `pic` (a convex polygon) leaves on its two
 /// sides across `rows` (top and bottom over columns; left and right over rows, `rows` true), over
 /// the columns (rows) the picture reaches: a column it misses is bare from the side, counted by
-/// the rows. `None` when it reaches none of the region's.
+/// the rows; a column it crosses only outside the region counts as wholly bare. `None` when it
+/// reaches none of the region's.
 fn bare_along(pic: &[Point], region: &[Point], rows: bool) -> Option<(f64, f64)> {
     let coord = |p: &Point| if rows { p.y } else { p.x };
     let span = |poly: &[Point]| poly.iter().map(coord).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)));
@@ -1690,17 +1718,24 @@ impl Item {
 
     /// The outline a picture is measured against when it is fitted or reported (see
     /// [`Graphic::cover_of`]), in the frame's inner space: the convex hull of the frame's path,
-    /// curves flattened to within 0.05 pt (an ellipse's curve, a polygon's corners). A concave
-    /// frame counts as its hull and corner options (rounded, bevelled) as square corners, so the
-    /// measure errs towards calling a corner bare. Empty for a frame with no path.
+    /// curves flattened to within 0.002 pt (an ellipse's curve, a polygon's corners). A curve's
+    /// chords lie inside it by up to that tolerance, so the hull of a curved outline is pushed out
+    /// by it: the measure errs towards bare, never towards covered (the tolerance is below the
+    /// cover's 0.01 pt slack, so a straight side still reads as exact). A concave frame counts as
+    /// its hull and corner options (rounded, bevelled) as square corners, so the measure errs
+    /// towards calling a corner bare. Empty for a frame with no path.
     pub fn fit_region(&self) -> Vec<Point> {
         use designcraft_geom::kurbo::{PathEl, flatten};
+        const TOL: f64 = 0.002;
+        let path = self.path.to_bezpath();
+        let curved = path.elements().iter().any(|el| matches!(el, PathEl::CurveTo(..) | PathEl::QuadTo(..)));
         let mut pts = Vec::new();
-        flatten(self.path.to_bezpath(), 0.05, |el| match el {
+        flatten(path, TOL, |el| match el {
             PathEl::MoveTo(p) | PathEl::LineTo(p) => pts.push(p),
             _ => {}
         });
-        hull(pts)
+        let h = hull(pts);
+        if curved { grown(&h, TOL) } else { h }
     }
 
     /// The box a gradient feather spans, in item space: the path's bounds, or a group's visible
