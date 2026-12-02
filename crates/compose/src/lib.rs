@@ -1495,9 +1495,15 @@ fn compose_with_db(doc: &Document, story: &Story, frames: &[FrameSpec], opts: &C
         }
         if cur.last_baseline.is_some() {
             // Same style as the previous paragraph with a same-style spacing: it replaces space after + before.
-            let same_style = pi.checked_sub(1).and_then(|p| story.paras.get(p)).is_some_and(|prev| prev.style == pf.style && prev.table.is_none());
+            // A paragraph that holds a table is a paragraph of its style like any other, as in
+            // InDesign: the gap replaces its space after too, while the table's own space after stays.
+            let prev = pi.checked_sub(1);
+            let same_style = prev.and_then(|p| story.paras.get(p)).is_some_and(|prev| prev.style == pf.style);
             match pp.same_para_style_spacing {
-                Some(gap) if same_style => cur.pending = gap,
+                Some(gap) if same_style => {
+                    let table_after = prev.and_then(|p| story.para_table(p)).map_or(0.0, |t| t.options.space_after);
+                    cur.pending = table_after + gap;
+                }
                 _ => cur.pending += if text_above { pp.space_before.max(pp.span_space_before) } else { pp.space_before },
             }
         }

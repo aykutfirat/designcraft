@@ -7385,6 +7385,49 @@ fn same_para_style_spacing_replaces_space_between_same_style_paragraphs() {
     assert!((mixed[1] - mixed[0] - 14.4).abs() < 1e-6 && (mixed[2] - mixed[1] - 14.4 - 15.0).abs() < 1e-6, "{mixed:?}");
 }
 
+/// A paragraph holding a table, then text of the same style with a same-style spacing: the gap
+/// replaces the paragraphs' space after and before below the table, as between two lines of text
+/// (InDesign set such a footnote 6.66 pt higher than the engine: Space Before 9 against a gap of
+/// 2.34, and the footnote fell out of its frame). The table's own space after stays.
+#[test]
+fn same_para_style_spacing_applies_below_a_table_paragraph() {
+    let place = |same: Option<Option<f64>>, other_after: bool| {
+        let mut t = filled(2, 2, 0, 200.0);
+        t.options.space_before = 0.0;
+        t.options.space_after = 1.5;
+        let (mut d, sid, _) = doc_with("", Rect::new(0.0, 0.0, 400.0, 1000.0), ParaAttrs::default());
+        let st = d.story_mut(sid).unwrap();
+        st.insert_table(0, t);
+        let end = st.len();
+        st.insert(end, "After");
+        let end = st.len();
+        st.format_paras(0..end, |p| {
+            p.para.space_before = Some(9.0);
+            p.para.space_after = Some(3.0);
+            p.para.same_para_style_spacing = same;
+        });
+        if other_after {
+            let st = std::sync::Arc::make_mut(d.stories.get_mut(&sid).unwrap());
+            let last = st.paras.len() - 1;
+            st.paras[last].style = "Other".into();
+        }
+        d.check().unwrap();
+        let cs = compose_story(&d, sid, &ComposeOptions::default());
+        let bottom = cs.frames[0].tables[0].rect.y1;
+        let line = cs.frames[0].lines.last().unwrap();
+        (line.baseline - bottom, line.leading)
+    };
+    // No same-style spacing: table space after 1.5 + space after 3 + space before 9.
+    let (gap, lead) = place(None, false);
+    assert!((gap - lead - 13.5).abs() < 1e-6, "gap {gap}, leading {lead}");
+    // Same style with a gap of 2.34: table space after 1.5 + 2.34.
+    let (gap, lead) = place(Some(Some(2.34)), false);
+    assert!((gap - lead - 3.84).abs() < 1e-6, "gap {gap}, leading {lead}");
+    // A different style below the table keeps the ordinary spacing.
+    let (gap, lead) = place(Some(Some(2.34)), true);
+    assert!((gap - lead - 13.5).abs() < 1e-6, "gap {gap}, leading {lead}");
+}
+
 // ---------- balance columns ----------
 
 /// A story of `paras` body paragraphs in one frame of `columns` columns, Balance Columns `on`.
