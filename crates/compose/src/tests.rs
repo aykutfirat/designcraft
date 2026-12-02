@@ -1075,6 +1075,44 @@ fn optical_kerning_adds_tracking_on_top() {
     }
 }
 
+/// `text` in `family` at 48 pt with `caps`, `kerning` and `tracking`: the line's width and how
+/// far from the line's start its first glyph is drawn.
+fn set_caps(text: &str, family: &str, caps: designcraft_doc::Capitalization, kerning: designcraft_doc::Kerning, tracking: f64) -> (f64, f64) {
+    let (mut d, sid, _) = doc_with(text, Rect::new(0.0, 0.0, 2000.0, 200.0), ParaAttrs::default());
+    d.story_mut(sid).unwrap().format_chars(0..text.len(), |f| {
+        f.over.font_family = Some(family.into());
+        f.over.size = Some(48.0);
+        f.over.capitalization = Some(caps);
+        f.over.kerning = Some(kerning);
+        f.over.tracking = Some(tracking);
+    });
+    let cs = compose_story(&d, sid, &ComposeOptions::default());
+    let l = &cs.frames[0].lines[0];
+    (l.end_x - l.x0, l.glyphs.iter().find(|g| g.visible).map_or(f64::NAN, |g| g.x - l.x0))
+}
+
+#[test]
+fn all_caps_takes_the_fonts_capital_spacing() {
+    use designcraft_doc::{Capitalization, Kerning};
+    // InDesign sets All Caps text with the font's Capital Spacing (`cpsp`) on top of kerning and
+    // tracking; capitals typed as capitals get none. Inter's draws each capital 16 units (of 2048)
+    // right and widens it by 32: two capitals at 48 pt set 1.5 pt wider, the first drawn 0.375 pt
+    // right. Optical measures its pairs without it, so it moves them by the same amount.
+    let unit = 48.0 / 2048.0;
+    for kerning in [Kerning::Metrics, Kerning::Optical, Kerning::None] {
+        for tracking in [0.0, -20.0] {
+            let (typed, typed_x) = set_caps("HH", "Inter", Capitalization::Normal, kerning, tracking);
+            let (caps, caps_x) = set_caps("hh", "Inter", Capitalization::AllCaps, kerning, tracking);
+            assert!((caps - typed - 64.0 * unit).abs() < 1e-6, "{kerning:?} {tracking}: all caps {caps:.4} vs typed {typed:.4}");
+            assert!((caps_x - typed_x - 16.0 * unit).abs() < 1e-6, "{kerning:?} {tracking}: first glyph at {caps_x:.4} vs {typed_x:.4}");
+            // A face without capital spacing sets All Caps as the capitals typed.
+            let (typed, typed_x) = set_caps("HH", "Source Sans 3", Capitalization::Normal, kerning, tracking);
+            let (caps, caps_x) = set_caps("hh", "Source Sans 3", Capitalization::AllCaps, kerning, tracking);
+            assert!((caps - typed).abs() < 1e-9 && (caps_x - typed_x).abs() < 1e-9, "{kerning:?} {tracking}: {caps:.4} vs {typed:.4}");
+        }
+    }
+}
+
 #[test]
 fn optical_kerning_is_bounded_and_skips_spaces() {
     use designcraft_doc::Kerning;

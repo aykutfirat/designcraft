@@ -725,10 +725,16 @@ fn shape_run(
     out: &mut Vec<Glyph>,
 ) {
     let start = out.len();
-    shape_run_raw(db, text, range, p, env, styles, sub, out);
+    shape_run_raw(db, text, range.clone(), p, env, styles, sub, out);
+    let spacing = capital_spacing(db, text, range, p, env, styles, sub, out, start);
     let run = &mut out[start..];
     if p.kerning == Kerning::Optical {
         crate::optical::kern_run(db, run, p.tracking / 1000.0 * p.size);
+    }
+    // Like tracking, capital spacing goes on after the pairs are kerned.
+    for (g, (dx, adv)) in run.iter_mut().zip(spacing) {
+        g.dx += dx;
+        g.adv += adv;
     }
     let em = p.size * p.h_scale;
     for g in run.iter_mut().filter(|g| g.adv > 0.0 && !g.ch.is_control()) {
@@ -770,6 +776,40 @@ fn shape_run(
             g.break_after = Some(false);
         }
     }
+}
+
+/// The font's Capital Spacing (`cpsp`) on the All Caps run shaped into `out[start..]`: what it
+/// adds to each glyph's placement and advance, in points. InDesign sets All Caps text with it (a
+/// capital typed as a capital gets none), on top of kerning and tracking: Optical measures its
+/// pairs without it. Empty when the run is not All Caps or its features name `cpsp` themselves;
+/// zeros when the font has none. `cpsp` is a positioning feature: a font whose `cpsp` changes the
+/// glyphs gets the glyphs it asks for in place of the run, kerned with its spacing in them.
+#[allow(clippy::too_many_arguments)]
+fn capital_spacing(
+    db: &ScopedFonts<'_>,
+    text: &str,
+    range: std::ops::Range<usize>,
+    p: &CharProps,
+    env: TypeEnv,
+    styles: &StyleRuns<'_>,
+    sub: &SubstCtx,
+    out: &mut Vec<Glyph>,
+    start: usize,
+) -> Vec<(f64, f64)> {
+    if p.capitalization != Capitalization::AllCaps || p.otf_features.iter().any(|f| f.trim_start_matches(['+', '-']) == "cpsp") {
+        return Vec::new();
+    }
+    let mut spaced_props = p.clone();
+    spaced_props.otf_features.push("cpsp".into());
+    let plain = out.get(start..).unwrap_or_default();
+    let mut spaced = Vec::with_capacity(plain.len());
+    shape_run_raw(db, text, range, &spaced_props, env, styles, sub, &mut spaced);
+    if spaced.len() == plain.len() && spaced.iter().zip(plain).all(|(s, g)| s.gid == g.gid && s.face == g.face) {
+        return spaced.iter().zip(plain).map(|(s, g)| (s.dx - g.dx, s.adv - g.adv)).collect();
+    }
+    out.truncate(start);
+    out.extend(spaced);
+    Vec::new()
 }
 
 #[allow(clippy::too_many_arguments)]
