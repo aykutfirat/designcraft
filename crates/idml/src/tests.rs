@@ -2685,6 +2685,89 @@ fn split_columns_import_and_round_trip() {
     assert_eq!((b.span_columns, b.split_inside_gutter, b.split_outside_gutter), (a.span_columns, a.split_inside_gutter, a.split_outside_gutter));
 }
 
+/// Paragraph styles for `compound_paragraph_settings_inherit_part_by_part`: `Parent` sets every
+/// part of each compound setting; each child sets one part, the rest coming from `Parent`.
+const PART_STYLES: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<idPkg:Styles xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="16.0">
+  <RootParagraphStyleGroup Self="rp">
+    <ParagraphStyle Self="ParagraphStyle/$ID/[No paragraph style]" Name="$ID/[No paragraph style]" SpanColumnType="SingleColumn" NumberingStartAt="1">
+      <Properties><SpanSplitColumnCount type="enumeration">All</SpanSplitColumnCount></Properties>
+    </ParagraphStyle>
+    <ParagraphStyle Self="ParagraphStyle/Parent" Name="Parent" SpanColumnType="SplitColumns" GridAlignment="AlignToBaseline" GridAlignFirstLineOnly="true"
+      NumberingContinue="false" NumberingStartAt="5"
+      ParagraphShadingTopOffset="2" ParagraphShadingLeftOffset="3" ParagraphShadingBottomOffset="4" ParagraphShadingRightOffset="5"
+      ParagraphBorderTopLineWeight="2" ParagraphBorderLeftLineWeight="3" ParagraphBorderBottomLineWeight="4" ParagraphBorderRightLineWeight="5"
+      ParagraphBorderTopOffset="6" ParagraphBorderLeftOffset="7" ParagraphBorderBottomOffset="8" ParagraphBorderRightOffset="9"
+      ParagraphBorderTopLeftCornerOption="RoundedCorner" ParagraphBorderTopLeftCornerRadius="6"
+      ParagraphBorderTopRightCornerOption="BevelCorner" ParagraphBorderTopRightCornerRadius="4"
+      ParagraphBorderBottomRightCornerOption="InsetCorner" ParagraphBorderBottomRightCornerRadius="3"
+      ParagraphBorderBottomLeftCornerOption="RoundedCorner" ParagraphBorderBottomLeftCornerRadius="2">
+      <Properties><BasedOn type="object">ParagraphStyle/$ID/[No paragraph style]</BasedOn><SpanSplitColumnCount type="short">2</SpanSplitColumnCount></Properties>
+    </ParagraphStyle>
+    <ParagraphStyle Self="ParagraphStyle/Spanner" Name="Spanner" SpanColumnType="SpanColumns">
+      <Properties><BasedOn type="object">ParagraphStyle/$ID/[No paragraph style]</BasedOn><SpanSplitColumnCount type="short">3</SpanSplitColumnCount></Properties>
+    </ParagraphStyle>
+    <ParagraphStyle Self="ParagraphStyle/Three" Name="Three">
+      <Properties><BasedOn type="object">ParagraphStyle/Parent</BasedOn><SpanSplitColumnCount type="short">3</SpanSplitColumnCount></Properties>
+    </ParagraphStyle>
+    <ParagraphStyle Self="ParagraphStyle/SplitOfSpanner" Name="SplitOfSpanner" SpanColumnType="SplitColumns">
+      <Properties><BasedOn type="object">ParagraphStyle/Spanner</BasedOn></Properties>
+    </ParagraphStyle>
+    <ParagraphStyle Self="ParagraphStyle/OneSide" Name="OneSide" GridAlignment="AlignToBaseline" NumberingStartAt="7"
+      ParagraphShadingTopOffset="12" ParagraphBorderLeftLineWeight="0.5" ParagraphBorderRightOffset="1"
+      ParagraphBorderTopLeftCornerRadius="10">
+      <Properties><BasedOn type="object">ParagraphStyle/Parent</BasedOn></Properties>
+    </ParagraphStyle>
+    <ParagraphStyle Self="ParagraphStyle/Restart" Name="Restart" NumberingContinue="false" GridAlignFirstLineOnly="false">
+      <Properties><BasedOn type="object">ParagraphStyle/Parent</BasedOn></Properties>
+    </ParagraphStyle>
+    <ParagraphStyle Self="ParagraphStyle/RestartRoot" Name="RestartRoot" NumberingContinue="false">
+      <Properties><BasedOn type="object">ParagraphStyle/$ID/[No paragraph style]</BasedOn></Properties>
+    </ParagraphStyle>
+  </RootParagraphStyleGroup>
+</idPkg:Styles>"#;
+
+/// InDesign inherits each part of a compound paragraph setting on its own: a style or a range that
+/// sets only a split's column count keeps its based-on style's split (a 3-column list based on a
+/// 2-column one is set in 3), and likewise a grid's first-line-only flag, a numbering restart's
+/// number, one side of a shading or border and one corner.
+#[test]
+fn compound_paragraph_settings_inherit_part_by_part() {
+    use designcraft_doc::{GridAlign, SpanColumns};
+    use designcraft_geom::corners::{Corner, CornerShape};
+    let story = r#"<idPkg:Story xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging"><Story Self="s1">
+      <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Parent">
+        <Properties><SpanSplitColumnCount type="short">4</SpanSplitColumnCount></Properties>
+        <CharacterStyleRange AppliedCharacterStyle="CharacterStyle/$ID/[No character style]"><Content>Four</Content><Br/></CharacterStyleRange>
+      </ParagraphStyleRange>
+      <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Spanner" SpanColumnType="SplitColumns">
+        <CharacterStyleRange AppliedCharacterStyle="CharacterStyle/$ID/[No character style]"><Content>Local split</Content></CharacterStyleRange>
+      </ParagraphStyleRange></Story></idPkg:Story>"#;
+    let d = import_idml_with(&fixture_with_table_styles(PART_STYLES, story), &|_| None).unwrap();
+    let style = |name: &str| d.styles.resolve_para_style(name).0;
+    assert_eq!(style("Parent").span_columns, SpanColumns::Split(2));
+    assert_eq!(style("Three").span_columns, SpanColumns::Split(3), "the count alone keeps the parent's split");
+    assert_eq!(style("SplitOfSpanner").span_columns, SpanColumns::Split(3), "the type alone keeps the parent's count");
+    let s = d.stories.values().find(|s| s.text.contains("Four")).unwrap();
+    let local = |i: usize| s.paras[i].para.span_columns;
+    assert_eq!((local(0), local(1)), (Some(SpanColumns::Split(4)), Some(SpanColumns::Split(3))), "a range's part keeps its style's other part");
+
+    let one = style("OneSide");
+    assert_eq!(one.grid_align, GridAlign::FirstLineOnly);
+    assert_eq!(one.start_at, Some(7));
+    assert_eq!(one.shading_offsets, [12.0, 3.0, 4.0, 5.0]);
+    assert_eq!(one.border_weights, [2.0, 0.5, 4.0, 5.0]);
+    assert_eq!(one.border_offsets, [6.0, 7.0, 8.0, 1.0]);
+    let corner = |shape, size| Corner { shape, size };
+    assert_eq!(
+        one.border_corners,
+        [corner(CornerShape::Rounded, 10.0), corner(CornerShape::Bevel, 4.0), corner(CornerShape::Inset, 3.0), corner(CornerShape::Rounded, 2.0)]
+    );
+    let restart = style("Restart");
+    assert_eq!((restart.start_at, restart.grid_align), (Some(5), GridAlign::AllLines));
+    assert_eq!(style("RestartRoot").start_at, Some(1), "a restart with no number of its own starts at its chain's number");
+}
+
 #[test]
 fn paragraph_border_shading_span_and_list_options_import_and_round_trip() {
     use designcraft_doc::{BoxBottom, BoxTop, BoxWidth, Cap, Join, ListAlign, StrokeType};

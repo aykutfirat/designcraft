@@ -470,21 +470,9 @@ fn parse_point(s: Option<&str>) -> Option<Point> {
 /// InDesign's corner size where a file gives a corner shape without one.
 const INDESIGN_CORNER_SIZE: f64 = 12.0;
 
-/// The four corners of a paragraph border or shading (`prefix` `ParagraphBorder` /
-/// `ParagraphShading`): top left, top right, bottom right, bottom left. Unset when none is given.
-fn corners(e: &El, prefix: &str) -> Option<[Corner; 4]> {
-    let keys = ["TopLeft", "TopRight", "BottomRight", "BottomLeft"];
-    let shapes = keys.map(|n| e.prop(&format!("{prefix}{n}CornerOption")));
-    let sizes = keys.map(|n| e.num(&format!("{prefix}{n}CornerRadius")));
-    if shapes.iter().all(Option::is_none) && sizes.iter().all(Option::is_none) {
-        return None;
-    }
-    let mut out = [Corner::default(); 4];
-    for (c, (shape, size)) in out.iter_mut().zip(shapes.iter().zip(sizes)) {
-        c.shape = shape.as_deref().map_or(designcraft_geom::corners::CornerShape::None, |s| names::corner_in(s.trim()));
-        c.size = size.filter(|v| v.is_finite()).map_or(12.0, |v| v.max(0.0));
-    }
-    Some(out)
+/// A setting's value as a finite number.
+fn number(v: Option<String>) -> Option<f64> {
+    v.and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite())
 }
 
 /// IDML tint (percent; `-1` = the colour's own tint, 100 %) → 0..1.
@@ -1763,10 +1751,13 @@ impl<'r> Importer<'r> {
             let r = r.trim().trim_start_matches("NumberingList/");
             a.list_name = Some(if r.starts_with("$ID/") { String::new() } else { unescape_id(r) });
         }
-        match e.prop("NumberingContinue").as_deref().map(str::trim) {
-            Some("false") => a.start_at = Some(e.num("NumberingStartAt").map(|n| n.max(1.0) as u32)),
-            Some("true") => a.start_at = Some(None),
-            _ => {}
+        if let Some([cont, start]) = self.para_parts(e, ["NumberingContinue", "NumberingStartAt"].map(String::from)) {
+            match cont.as_deref().map(str::trim) {
+                // Start At with no number anywhere in the chain is InDesign's default, 1.
+                Some("false") => a.start_at = Some(Some(number(start).map_or(1, |n| n.max(1.0) as u32))),
+                Some("true") => a.start_at = Some(None),
+                _ => {}
+            }
         }
         // Nested and GREP styles.
         if let Some(l) = e.prop_el("AllNestedStyles") {
@@ -1822,10 +1813,10 @@ impl<'r> Importer<'r> {
             a.drop_cap_align_left = Some(bits & 1 != 0);
             a.drop_cap_scale_descenders = Some(bits & 2 != 0);
         }
-        if let Some(g) = e.prop("GridAlignment") {
+        if let Some([Some(g), first]) = self.para_parts(e, ["GridAlignment", "GridAlignFirstLineOnly"].map(String::from)) {
             a.grid_align = Some(if g.trim() == "None" {
                 GridAlign::None
-            } else if e.boolean("GridAlignFirstLineOnly") == Some(true) {
+            } else if first.as_deref().map(str::trim) == Some("true") {
                 GridAlign::FirstLineOnly
             } else {
                 GridAlign::AllLines
@@ -1862,11 +1853,13 @@ impl<'r> Importer<'r> {
         a.keep_first = u("KeepFirstLines");
         a.keep_last = u("KeepLastLines");
         a.start_paragraph = e.prop("StartParagraph").and_then(|v| names::start_para_in(v.trim()));
-        if let Some(t) = e.prop("SpanColumnType") {
-            let n = e.prop("SpanSplitColumnCount").and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0);
-            a.span_columns = Some(match t.trim() {
-                "SpanColumns" => SpanColumns::Span(n),
-                "SplitColumns" => SpanColumns::Split(n.max(2)),
+        // A count alone ("3 columns" based on a 2-column split) keeps the chain's type, and a type
+        // alone its count.
+        if let Some([t, n]) = self.para_parts(e, ["SpanColumnType", "SpanSplitColumnCount"].map(String::from)) {
+            let n = n.and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0);
+            a.span_columns = Some(match t.as_deref().map(str::trim) {
+                Some("SpanColumns") => SpanColumns::Span(n),
+                Some("SplitColumns") => SpanColumns::Split(n.max(2)),
                 _ => SpanColumns::Single,
             });
         }
@@ -1921,22 +1914,25 @@ impl<'r> Importer<'r> {
             a.shading_color = Some(self.swatch_ref(c.trim()));
         }
         a.shading_tint = tint(e.num("ParagraphShadingTint"));
-        let sides = |f: &dyn Fn(&str) -> String| -> Option<[f64; 4]> {
-            let v = ["Top", "Left", "Bottom", "Right"].map(|s| e.num(&f(s)));
-            v.iter().any(Option::is_some).then(|| v.map(|x| x.unwrap_or(0.0)))
+        // Each side of a box is inherited on its own; one the whole chain leaves unset is the
+        // model's default (borders 1 pt, offsets 0).
+        let sides = |f: &dyn Fn(&str) -> String, default: f64| -> Option<[f64; 4]> {
+            let v = self.para_parts(e, ["Top", "Left", "Bottom", "Right"].map(f))?;
+            Some(v.map(|x| number(x).unwrap_or(default)))
         };
-        a.shading_offsets = sides(&|s| format!("ParagraphShading{s}Offset"));
+        a.shading_offsets = sides(&|s| format!("ParagraphShading{s}Offset"), 0.0);
+        a.border_weights = sides(&|s| format!("ParagraphBorder{s}LineWeight"), 1.0);
+        a.border_offsets = sides(&|s| format!("ParagraphBorder{s}Offset"), 0.0);
+        a.border_corners = self.para_corners(e, "ParagraphBorder");
+        a.shading_corners = self.para_corners(e, "ParagraphShading");
         a.border_on = e.boolean("ParagraphBorderOn");
         if let Some(c) = e.prop("ParagraphBorderColor") {
             a.border_color = Some(self.swatch_ref(c.trim()));
         }
         a.border_tint = tint(e.num("ParagraphBorderTint"));
-        a.border_weights = sides(&|s| format!("ParagraphBorder{s}LineWeight"));
-        a.border_offsets = sides(&|s| format!("ParagraphBorder{s}Offset"));
         a.border_type = e.prop("ParagraphBorderType").map(|v| names::stroke_type_in(v.trim()));
         a.border_cap = e.prop("ParagraphBorderStrokeEndCap").map(|v| names::cap_in(v.trim()));
         a.border_join = e.prop("ParagraphBorderStrokeEndJoin").map(|v| names::join_in(v.trim()));
-        a.border_corners = corners(e, "ParagraphBorder");
         a.border_width = e.prop("ParagraphBorderWidth").map(|v| names::box_width_in(v.trim()));
         a.border_top = e.prop("ParagraphBorderTopOrigin").map(|v| names::box_top_in(v.trim()));
         a.border_bottom = e.prop("ParagraphBorderBottomOrigin").map(|v| names::box_bottom_in(v.trim()));
@@ -1946,7 +1942,6 @@ impl<'r> Importer<'r> {
             a.border_gap_color = Some(self.swatch_ref(c.trim()));
         }
         a.border_gap_tint = tint(e.num("ParagraphBorderGapTint"));
-        a.shading_corners = corners(e, "ParagraphShading");
         a.shading_width = e.prop("ParagraphShadingWidth").map(|v| names::box_width_in(v.trim()));
         a.shading_top = e.prop("ParagraphShadingTopOrigin").map(|v| names::box_top_in(v.trim()));
         a.shading_bottom = e.prop("ParagraphShadingBottomOrigin").map(|v| names::box_bottom_in(v.trim()));
@@ -2033,6 +2028,30 @@ impl<'r> Importer<'r> {
             next = s.prop("BasedOn").map(style_ref);
         }
         None
+    }
+
+    /// Settings `keys` that IDML inherits one by one but the model keeps as one value (a split's
+    /// type and column count, the four sides or corners of a box): when `e` sets any of them,
+    /// each is `e`'s own or its paragraph style chain's, so a part set alone keeps the others;
+    /// `None` when `e` sets none of them (the whole value is inherited).
+    fn para_parts<const N: usize>(&self, e: &El, keys: [String; N]) -> Option<[Option<String>; N]> {
+        keys.iter().any(|k| e.prop(k).is_some()).then(|| keys.map(|k| self.para_setting(e, &k)))
+    }
+
+    /// The four corners of a paragraph border or shading (`prefix` `ParagraphBorder` or
+    /// `ParagraphShading`): top left, top right, bottom right, bottom left, each corner's shape
+    /// and size inherited on its own. Unset when `e` gives none of them.
+    fn para_corners(&self, e: &El, prefix: &str) -> Option<[Corner; 4]> {
+        let keys = ["TopLeft", "TopRight", "BottomRight", "BottomLeft"];
+        let [o0, o1, o2, o3] = keys.map(|n| format!("{prefix}{n}CornerOption"));
+        let [r0, r1, r2, r3] = keys.map(|n| format!("{prefix}{n}CornerRadius"));
+        let [s0, s1, s2, s3, z0, z1, z2, z3] = self.para_parts(e, [o0, o1, o2, o3, r0, r1, r2, r3])?;
+        let mut out = [Corner::default(); 4];
+        for (corner, (shape, size)) in out.iter_mut().zip([s0, s1, s2, s3].into_iter().zip([z0, z1, z2, z3])) {
+            corner.shape = shape.as_deref().map_or(designcraft_geom::corners::CornerShape::None, |s| names::corner_in(s.trim()));
+            corner.size = number(size).map_or(INDESIGN_CORNER_SIZE, |v| v.max(0.0));
+        }
+        Some(out)
     }
 
     fn cell_style_ref(&self, reference: &str) -> String {
