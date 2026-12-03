@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use designcraft_doc::{CharAttrs, Document, Story, Styles};
-use designcraft_fonts::FontSource;
+use designcraft_fonts::{FontSource, ScopedFonts};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, bad, cmd, has_doc, str_param};
@@ -13,7 +13,7 @@ use crate::{Result, Session};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(query "font.list", "Fonts in Document", [], None, "{pages?: false} → [{family, style, characters, missing, styleMissing, source: bundled|installed|document|added (null when missing), matchStatus: exact|styleSubstitute|missing, resolvedFamily, resolvedStyle, replacementFamily, replacementStyle, pages (with pages: true): the document pages its text is placed on, 0-based as preflight's (text on a parent page: every page that shows it; in a cell or a footnote: its frame's page; overset: none)}] (missing first)", has_doc, |s, p| {
+        cmd!(query "font.list", "Fonts in Document", [], None, "{pages?: false} → [{family, style, characters, labelCharacters (of them, in list labels: bullets and numbers), missing, styleMissing, source: bundled|installed|document|added (null when missing), matchStatus: exact|styleSubstitute|missing, resolvedFamily, resolvedStyle, replacementFamily, replacementStyle, pages (with pages: true): the document pages its text is placed on, 0-based as preflight's (text on a parent page: every page that shows it; in a cell or a footnote: its frame's page; overset: none)}] (missing first)", has_doc, |s, p| {
             if p.get("pages").and_then(Value::as_bool).unwrap_or(false) {
                 return Ok(Value::Array(list_with_pages(s)?));
             }
@@ -48,6 +48,8 @@ pub(super) struct UsedFont {
     pub family: String,
     pub style: String,
     pub characters: usize,
+    /// Of [`Self::characters`], those of list labels (bullets and numbers).
+    pub label_characters: usize,
     pub missing: bool,
     pub style_missing: bool,
     pub source: Option<&'static str>,
@@ -79,16 +81,48 @@ fn list_with_pages(s: &Session) -> Result<Vec<Value>> {
         .collect())
 }
 
-/// One stretch of a story's text and the font it asks for: (story bytes, family, style).
-type Asked = (std::ops::Range<usize>, String, String);
+/// One stretch of a story's text, or one list label, and the font it asks for.
+struct Asked {
+    /// Story bytes; a list label's are empty, at the start of its paragraph.
+    range: std::ops::Range<usize>,
+    /// A list label's text (in a composite font, one character of it).
+    label: Option<String>,
+    family: String,
+    style: String,
+}
 
-/// The font each stretch of a story's text asks for, in text order. A composite font gives each
-/// character the font its entry names (a character it has no entry for asks for none), and an
-/// empty paragraph asks for its font with an empty range at its start.
-fn asked_fonts(d: &Document, st: &Story) -> Vec<Asked> {
+impl Asked {
+    /// The characters set in this font.
+    fn text<'a>(&'a self, st: &'a Story) -> &'a str {
+        self.label.as_deref().unwrap_or_else(|| st.text.get(self.range.clone()).unwrap_or(""))
+    }
+}
+
+/// The font each stretch of a story's text asks for, in text order, each paragraph's list label
+/// (bullet or number, as layout sets it) first. A composite font gives each character the font
+/// its entry names (a character it has no entry for asks for none), and an empty paragraph asks
+/// for its font with an empty range at its start.
+fn asked_fonts(d: &Document, db: &ScopedFonts<'_>, st: &Story) -> Vec<Asked> {
     let mut out = Vec::new();
+    let labels = designcraft_compose::list_labels(d, db, st);
+    let mut ask = |range: std::ops::Range<usize>, label: Option<&str>, family: &str, style: &str| {
+        let Some(f) = d.styles.composite_font(family) else {
+            out.push(Asked { range, label: label.map(str::to_string), family: family.to_string(), style: style.to_string() });
+            return;
+        };
+        let text = label.unwrap_or_else(|| st.text.get(range.clone()).unwrap_or(""));
+        for (i, c) in text.char_indices() {
+            if let Some(e) = f.entry(c) {
+                let range = if label.is_some() { range.clone() } else { range.start + i..range.start + i + c.len_utf8() };
+                out.push(Asked { range, label: label.map(|_| c.to_string()), family: e.family.clone(), style: e.style.clone() });
+            }
+        }
+    };
     for (pi, r) in st.para_ranges().iter().enumerate() {
         let Some(para) = st.paras.get(pi) else { continue };
+        if let Some(label) = labels.get(pi).and_then(Option::as_ref) {
+            ask(r.start..r.start, Some(&label.text), &label.chars.font_family, &label.chars.font_style);
+        }
         let (_, base) = d.styles.resolve_para(para);
         for (rr, fmt) in st.runs() {
             let start = rr.start.max(r.start);
@@ -97,15 +131,7 @@ fn asked_fonts(d: &Document, st: &Story) -> Vec<Asked> {
                 continue;
             }
             let p = d.styles.resolve_char(&base, fmt);
-            if let Some(f) = d.styles.composite_font(&p.font_family) {
-                for (i, c) in st.text.get(start..end).unwrap_or("").char_indices() {
-                    if let Some(e) = f.entry(c) {
-                        out.push((start + i..start + i + c.len_utf8(), e.family.clone(), e.style.clone()));
-                    }
-                }
-            } else {
-                out.push((start..end, p.font_family, p.font_style));
-            }
+            ask(start..end, None, &p.font_family, &p.font_style);
         }
     }
     out
@@ -117,13 +143,14 @@ fn asked_fonts(d: &Document, st: &Story) -> Vec<Asked> {
 fn font_pages(s: &Session, d: &Document) -> BTreeMap<(String, String), Vec<usize>> {
     let mut on: BTreeMap<(String, String), std::collections::BTreeSet<usize>> = BTreeMap::new();
     let mut frame_pages: std::collections::HashMap<designcraft_doc::ItemId, Vec<usize>> = std::collections::HashMap::new();
+    let db = designcraft_fonts::FontDb::global().scoped(d.font_scope);
     for st in d.stories.values() {
         let cs = s.cache.get(d, st.id, None);
-        let asked = asked_fonts(d, st);
+        let asked = asked_fonts(d, &db, st);
         for f in &cs.frames {
             let pages = frame_pages.entry(f.frame).or_insert_with(|| pages_showing(s, d, f.frame));
             if !pages.is_empty() {
-                place(d, st, &asked, f, pages, 0, &mut on);
+                place(d, &db, st, &asked, f, pages, 0, &mut on);
             }
         }
     }
@@ -134,9 +161,12 @@ fn font_pages(s: &Session, d: &Document) -> BTreeMap<(String, String), Vec<usize
 const NESTED_TEXT_DEPTH: usize = 16;
 
 /// Puts `pages` on the fonts of a story's text composed in one frame (`asked`: the story's
-/// [`asked_fonts`]), and of the text of the table cells and footnotes placed in it.
+/// [`asked_fonts`]), and of the text of the table cells and footnotes placed in it. A list label
+/// is on the pages of the frame its paragraph starts in.
+#[allow(clippy::too_many_arguments)]
 fn place(
     d: &Document,
+    db: &ScopedFonts<'_>,
     st: &Story,
     asked: &[Asked],
     f: &designcraft_compose::FrameText,
@@ -148,27 +178,28 @@ fn place(
         return;
     }
     let shown = &f.range;
-    for (r, family, style) in asked {
+    for a in asked {
+        let r = &a.range;
         let placed = if r.is_empty() { shown.contains(&r.start) } else { r.start < shown.end && shown.start < r.end };
         if placed {
-            on.entry((family.clone(), style.clone())).or_default().extend(pages.iter().copied());
+            on.entry((a.family.clone(), a.style.clone())).or_default().extend(pages.iter().copied());
         }
     }
     for t in &f.tables {
         let Some(table) = st.tables.get(&t.table) else { continue };
         for c in &t.cells {
             let Some(cell) = table.cell(c.row, c.col) else { continue };
-            let asked = asked_fonts(d, &cell.text);
+            let asked = asked_fonts(d, db, &cell.text);
             for cf in &c.text.frames {
-                place(d, &cell.text, &asked, cf, pages, depth + 1, on);
+                place(d, db, &cell.text, &asked, cf, pages, depth + 1, on);
             }
         }
     }
     for n in &f.notes {
         let Some(note) = st.notes.get(n.index).filter(|note| note.id == n.id) else { continue };
-        let asked = asked_fonts(d, &note.text);
+        let asked = asked_fonts(d, db, &note.text);
         for nf in &n.text.frames {
-            place(d, &note.text, &asked, nf, pages, depth + 1, on);
+            place(d, db, &note.text, &asked, nf, pages, depth + 1, on);
         }
     }
 }
@@ -200,18 +231,23 @@ fn pages_showing(s: &Session, d: &Document, frame: designcraft_doc::ItemId) -> V
 
 pub(super) fn used_fonts(d: &Document) -> Vec<UsedFont> {
     let db = designcraft_fonts::FontDb::global().scoped(d.font_scope);
-    let mut used: BTreeMap<(String, String), (usize, std::collections::BTreeSet<char>)> = BTreeMap::new();
+    // (characters, of them in list labels, the distinct characters)
+    let mut used: BTreeMap<(String, String), (usize, usize, std::collections::BTreeSet<char>)> = BTreeMap::new();
     for_each_story(d, &mut |st| {
-        for (r, family, style) in asked_fonts(d, st) {
-            let text = st.text.get(r).unwrap_or("");
-            let entry = used.entry((family, style)).or_default();
-            entry.0 += text.chars().count();
-            entry.1.extend(text.chars());
+        for a in asked_fonts(d, &db, st) {
+            let text = a.text(st);
+            let entry = used.entry((a.family.clone(), a.style.clone())).or_default();
+            let n = text.chars().count();
+            entry.0 += n;
+            if a.label.is_some() {
+                entry.1 += n;
+            }
+            entry.2.extend(text.chars());
         }
     });
     let mut out: Vec<UsedFont> = used
         .into_iter()
-        .map(|((family, style), (n, characters))| {
+        .map(|((family, style), (n, labels, characters))| {
             let missing = !db.has_family(&family);
             let style_missing = !missing && !db.has_style(&family, &style);
             let resolved = db.face(&family, &style);
@@ -227,6 +263,7 @@ pub(super) fn used_fonts(d: &Document) -> Vec<UsedFont> {
                 family,
                 style,
                 characters: n,
+                label_characters: labels,
                 missing,
                 style_missing,
                 source,
@@ -768,5 +805,56 @@ mod page_tests {
         assert_eq!(body["pages"], json!([0, 1, 2]), "{fonts}");
         // Without asking, the list is as it was.
         assert!(s.execute("font.list", &json!({})).unwrap().as_array().unwrap().iter().all(|f| f.get("pages").is_none()));
+    }
+
+    /// A bullet or number set in a font the text doesn't use is a font of the document too
+    /// (InDesign lists a font used only in Bullets and Numbering among the document's fonts, and as
+    /// missing): the list counts its characters and names the pages its paragraphs start on, and
+    /// preflight reports it missing. An empty paragraph has no bullet.
+    #[test]
+    fn list_labels_are_fonts_of_the_document() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"pages": 2, "facingPages": false})).unwrap();
+        let on = |s: &mut Session, spread: usize, text: &str| {
+            let story = s
+                .execute("frame.create", &json!({"spread": spread, "rect": [72, 72, 400, 300], "content": "text", "text": text, "caret": false}))
+                .unwrap()["story"]
+                .clone();
+            s.execute("text.select", &json!({"story": story, "anchor": 0, "focus": text.len()})).unwrap();
+        };
+        on(&mut s, 0, "One\nTwo\n\nThree");
+        s.execute("type.para", &json!({"attrs": {"listType": "bullets", "bulletFont": "DC Absent Bullets", "bulletFontStyle": "Light"}})).unwrap();
+        s.execute("style.character.create", &json!({"name": "Number", "chars": {"fontFamily": "DC Absent Numbers", "fontStyle": "Bold"}})).unwrap();
+        on(&mut s, 1, "Mix\nStir");
+        s.execute("type.para", &json!({"attrs": {"listType": "numbers", "numberCharStyle": "Number"}})).unwrap();
+
+        let fonts = s.execute("font.list", &json!({"pages": true})).unwrap();
+        let font = |family: &str| {
+            fonts.as_array().unwrap().iter().find(|f| f["family"] == family).cloned().unwrap_or_else(|| panic!("{family} not listed: {fonts}"))
+        };
+        let pp = designcraft_doc::ParaProps::default();
+        let bullets = font("DC Absent Bullets");
+        assert_eq!((&bullets["style"], &bullets["matchStatus"]), (&json!("Light"), &json!("missing")), "{fonts}");
+        assert_eq!(bullets["characters"], 3 * pp.bullet_label().chars().count(), "three bullets, none for the empty paragraph: {fonts}");
+        assert_eq!(bullets["pages"], json!([0]), "{fonts}");
+        assert_eq!(bullets["labelCharacters"], bullets["characters"], "{fonts}");
+        let numbers = font("DC Absent Numbers");
+        assert_eq!(numbers["characters"], pp.number_label(1).chars().count() + pp.number_label(2).chars().count(), "{fonts}");
+        assert_eq!(numbers["pages"], json!([1]), "{fonts}");
+        assert_eq!(numbers["labelCharacters"], numbers["characters"], "{fonts}");
+        for f in fonts.as_array().unwrap().iter().filter(|f| !f["family"].as_str().unwrap().starts_with("DC Absent")) {
+            assert_eq!(f["labelCharacters"], 0, "the text's own font sets no label: {fonts}");
+        }
+        // The same fonts without pages, and in preflight.
+        assert!(s.execute("font.list", &json!({})).unwrap().as_array().unwrap().iter().any(|f| f["family"] == "DC Absent Bullets"));
+        let issues = s.execute("preflight.run", &json!({})).unwrap();
+        let missing: Vec<_> = issues["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["kind"] == "missingFont")
+            .map(|i| i["message"].as_str().unwrap().to_string())
+            .collect();
+        assert!(missing.iter().any(|m| m.contains("DC Absent Bullets")) && missing.iter().any(|m| m.contains("DC Absent Numbers")), "{missing:?}");
     }
 }
