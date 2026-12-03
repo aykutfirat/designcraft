@@ -1148,12 +1148,13 @@ fn optical_kerning_leaves_dash_pairs_alone() {
     }
 }
 
-/// The first line's break when `text` is set `width` wide, for each composer.
+/// The first line's break when `text` is set `width` wide, for each composer. Hyphenation is off,
+/// so only the spaces and the break under test compete.
 fn second_line_starts(text: &str, width: f64) -> Vec<(Composer, Option<usize>)> {
     [Composer::Paragraph, Composer::SingleLine]
         .into_iter()
         .map(|composer| {
-            let para = ParaAttrs { composer: Some(composer), ..Default::default() };
+            let para = ParaAttrs { composer: Some(composer), hyphenate: Some(false), ..Default::default() };
             let (d, sid, _) = doc_with(text, Rect::new(0.0, 0.0, width, 200.0), para);
             let cs = compose_story(&d, sid, &ComposeOptions::default());
             (composer, all_lines(&cs).get(1).map(|l| l.range.start))
@@ -1174,14 +1175,17 @@ fn right_edge(text: &str, byte: usize) -> f64 {
 /// closing punctuation.
 #[test]
 fn a_line_may_break_after_an_ellipsis_before_a_word() {
-    let text = "Wait for it\u{2026}then look again";
+    // "Wait for everything…" fits, "Wait for everything…then" doesn't, and "Wait for" alone would
+    // leave the line far short: both composers break after the ellipsis.
+    let text = "Wait for everything\u{2026}then look again";
     let after = text.find('\u{2026}').unwrap() + '\u{2026}'.len_utf8();
-    let it = text.find(" it").unwrap() + 1;
-    // "Wait for it…" fits, "Wait for it…then" doesn't.
     let width = (right_edge(text, after) + right_edge(text, text.find(" look").unwrap())) / 2.0;
     for (composer, start) in second_line_starts(text, width) {
         assert_eq!(start, Some(after), "{composer:?}");
     }
+    let text = "Wait for it\u{2026}then look again";
+    let after = text.find('\u{2026}').unwrap() + '\u{2026}'.len_utf8();
+    let it = text.find(" it").unwrap() + 1;
     // "Wait for it" fits, "Wait for it…" doesn't: the ellipsis stays with its word.
     let width = (right_edge(text, it + 2) + right_edge(text, after)) / 2.0;
     for (composer, start) in second_line_starts(text, width) {
@@ -1194,6 +1198,22 @@ fn a_line_may_break_after_an_ellipsis_before_a_word() {
         for (composer, start) in second_line_starts(&text, width) {
             assert_eq!(start, Some(it), "{close:?} {composer:?}");
         }
+    }
+}
+
+/// The Paragraph Composer breaks after an ellipsis only when the other breaks are much worse, as
+/// InDesign does: where ending the line at "Wait for" leaves a moderate gap, "it…then" stays
+/// together. The Single-line Composer still takes the last break that fits.
+#[test]
+fn the_paragraph_composer_keeps_an_ellipsis_with_its_word_when_it_can() {
+    let text = "Wait for it\u{2026}then look again";
+    let after = text.find('\u{2026}').unwrap() + '\u{2026}'.len_utf8();
+    let it = text.find(" it").unwrap() + 1;
+    // "Wait for it…" fits, "Wait for it…then" doesn't.
+    let width = (right_edge(text, after) + right_edge(text, text.find(" look").unwrap())) / 2.0;
+    for (composer, start) in second_line_starts(text, width) {
+        let expected = if matches!(composer, Composer::Paragraph) { it } else { after };
+        assert_eq!(start, Some(expected), "{composer:?}");
     }
 }
 

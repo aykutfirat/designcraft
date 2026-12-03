@@ -256,6 +256,15 @@ const FIT_EPS: f64 = 0.01;
 /// takes no more of them than it must, but below [`INF`] so they are legal.
 const EMERGENCY_PENALTY: f64 = 5000.0;
 
+/// Penalty for a break after an ellipsis before a word ("news…then"). InDesign's Paragraph
+/// Composer takes that break only when the other ways of setting the paragraph are much worse.
+/// Observed on one sentence set at ten measures: it broke there once, where keeping the ellipsis
+/// with the next word would have left two lines far short and added a line; in the other nine it
+/// kept them together, even where breaking would have evened the rag. Values from about 900 to
+/// 4000 reproduce all ten; this is their middle on a log scale. A hard hyphen costs 50, an
+/// emergency break 5000.
+const ELLIPSIS_BREAK_PENALTY: f64 = 2000.0;
+
 /// Does the glyph force a line end after it?
 /// A line may break between `a` and `b` in CJK text (any break next to an ideograph, kana or
 /// hangul), except where kinsoku forbids it: no line starts with closing punctuation, small
@@ -296,15 +305,20 @@ fn cjk_break(a: &Glyph, b: &Glyph, sp: &Spacing) -> bool {
     cjk_pair(a, b, sp.korean_char_breaks) && kinsoku_allows(a.ch, b.ch)
 }
 
-/// May a line break after `g`, before `next` (not a space), at no cost: after an en or em dash or
-/// a slash; after an ellipsis before a letter or digit (InDesign breaks "now…then" after the
-/// ellipsis, as Unicode's line breaking allows, but never before it nor before closing
-/// punctuation); where CJK text or the paragraph's kinsoku set allows. Hard hyphens break too,
-/// flagged (see [`items`]).
-fn breaks_after(g: &Glyph, next: &Glyph, sp: &Spacing) -> bool {
-    matches!(g.ch, '\u{2013}' | '\u{2014}' | '/')
-        || (g.ch == '\u{2026}' && next.ch.is_alphanumeric())
-        || g.break_after.unwrap_or_else(|| cjk_break(g, next, sp))
+/// The penalty for a line break after `g`, before `next` (not a space), or `None` where the line
+/// may not break. No cost after an en or em dash or a slash, or where CJK text or the paragraph's
+/// kinsoku set allows a break; [`ELLIPSIS_BREAK_PENALTY`] after an ellipsis before a letter or
+/// digit (InDesign breaks "now…then" after the ellipsis, as Unicode's line breaking allows, but
+/// never before it nor before closing punctuation). Hard hyphens break too, flagged (see
+/// [`items`]).
+fn break_after_cost(g: &Glyph, next: &Glyph, sp: &Spacing) -> Option<f64> {
+    if matches!(g.ch, '\u{2013}' | '\u{2014}' | '/') || g.break_after.unwrap_or_else(|| cjk_break(g, next, sp)) {
+        Some(0.0)
+    } else if g.ch == '\u{2026}' && next.ch.is_alphanumeric() {
+        Some(ELLIPSIS_BREAK_PENALTY)
+    } else {
+        None
+    }
 }
 
 pub fn is_forced(c: char) -> bool {
@@ -460,8 +474,8 @@ fn items(glyphs: &[Glyph], hyph_after: &[bool], emergency_after: &[bool], sp: &S
                 p.hang = right_hang(g, sp);
                 p.edge_elastic = crate::mojikumi::end_elastic(g, sp.justify, sp.kinsoku_priority != 3);
                 push_inword(&mut it, &mut ig, p, i + 1, sp);
-            } else if breaks_after(g, &glyphs[i + 1], sp) {
-                let mut p = Item::penalty(0.0, 0.0, false);
+            } else if let Some(cost) = break_after_cost(g, &glyphs[i + 1], sp) {
+                let mut p = Item::penalty(0.0, cost, false);
                 p.hang = right_hang(g, sp);
                 p.edge_elastic = crate::mojikumi::end_elastic(g, sp.justify, sp.kinsoku_priority != 3);
                 push_inword(&mut it, &mut ig, p, i + 1, sp);
@@ -957,7 +971,7 @@ pub fn greedy(
             x += adv;
             shrink += sp.box_elastic(g).1.iter().sum::<f64>();
             if i + 1 < n && !glyphs[i + 1].is_space() && !g.no_break && g.break_after != Some(false) {
-                if matches!(g.ch, '-' | '\u{2010}') || breaks_after(g, &glyphs[i + 1], sp) {
+                if matches!(g.ch, '-' | '\u{2010}') || break_after_cost(g, &glyphs[i + 1], sp).is_some() {
                     last_ok = Some((i + 1, false));
                     if x - hang_r <= w + FIT_EPS {
                         last_natural = last_ok;
