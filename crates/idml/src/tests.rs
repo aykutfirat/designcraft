@@ -11,6 +11,7 @@ mod assets;
 mod clipping;
 mod dash_strokes;
 mod decorations;
+mod eps_text;
 mod index_sort;
 mod liquid_guides;
 mod object_styles;

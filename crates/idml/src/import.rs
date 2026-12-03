@@ -280,6 +280,8 @@ struct Importer<'r> {
     stroke_styles: Vec<designcraft_doc::StrokeStyleDef>,
     styles: Styles,
     composite_names: HashMap<String, String>,
+    /// A font's PostScript name → (family, style), from the document's font list.
+    ps_fonts: HashMap<String, (String, String)>,
     mojikumi_names: HashMap<String, String>,
     kinsoku: HashMap<String, designcraft_doc::cjk::Kinsoku>,
     para_names: HashMap<String, String>,
@@ -510,6 +512,7 @@ impl<'r> Importer<'r> {
             stroke_styles: Vec::new(),
             styles,
             composite_names: HashMap::new(),
+            ps_fonts: HashMap::new(),
             mojikumi_names: HashMap::new(),
             kinsoku: HashMap::new(),
             para_names: HashMap::new(),
@@ -611,6 +614,12 @@ impl<'r> Importer<'r> {
                     }
                 }
                 _ => {}
+            }
+        }
+        for f in top.iter().filter(|e| e.local() == "FontFamily").flat_map(|e| e.find_all("Font")) {
+            if let (Some(ps), Some(family)) = (f.get("PostScriptName"), f.get("FontFamily").and_then(names::font_family_in)) {
+                let style = f.get("FontStyleName").unwrap_or("Regular").trim_start_matches("$ID/").to_string();
+                self.ps_fonts.entry(ps.to_string()).or_insert((family, style));
             }
         }
         for e in top.iter().filter(|e| e.local() == "CompositeFont") {
@@ -2447,7 +2456,7 @@ impl<'r> Importer<'r> {
                         b.push(&designcraft_doc::FOOTNOTE_REF.to_string(), &rcf);
                     }
                     // Anchored page items, including groups containing text frames.
-                    "Rectangle" | "Oval" | "Polygon" | "GraphicLine" | "Group" | "TextFrame" => {
+                    "Rectangle" | "Oval" | "Polygon" | "GraphicLine" | "Group" | "TextFrame" | "EPSText" => {
                         if let Some(item) = self.item(c, designcraft_geom::Affine::IDENTITY) {
                             use designcraft_doc::anchored::AnchorAlign as A;
                             // Each setting the item leaves unset comes from its object style chain,
@@ -2896,8 +2905,21 @@ impl<'r> Importer<'r> {
 
     fn item(&mut self, e: &El, parent: Affine) -> Option<Item> {
         let tag = e.local();
+        // Pasted type is read first, so one that can't be shown leaves nothing behind.
+        let eps = match tag {
+            "EPSText" => match crate::epstext::place(e) {
+                Ok(Some(p)) => Some(p),
+                // Blank text prints nothing.
+                Ok(None) => return None,
+                Err(why) => {
+                    self.warnings.push(format!("EPSText {}: {why}; it is not drawn", e.get("Self").unwrap_or("without an id")));
+                    return None;
+                }
+            },
+            _ => None,
+        };
         let shape = match tag {
-            "Rectangle" | "TextFrame" => Shape::Rectangle,
+            "Rectangle" | "TextFrame" | "EPSText" => Shape::Rectangle,
             "Oval" => Shape::Oval,
             "Polygon" => Shape::Polygon,
             "GraphicLine" => Shape::GraphicLine,
@@ -2909,10 +2931,17 @@ impl<'r> Importer<'r> {
             self.item_ids.insert(s.to_string(), id);
         }
         let layer = e.get("ItemLayer").and_then(|l| self.layer_ids.get(l)).copied().unwrap_or_else(|| self.layers[0].id);
-        let path = e.prop_el("PathGeometry").map(path_of).unwrap_or_default();
+        let path = match &eps {
+            // Pasted type has no path: its frame is laid out in the run's own space.
+            Some(p) => designcraft_geom::shapes::rectangle(p.frame),
+            None => e.prop_el("PathGeometry").map(path_of).unwrap_or_default(),
+        };
         let mut it = Item::new(id, layer, shape, path);
         it.source_id = e.get("Self").unwrap_or("").to_string();
         it.xf = parent * parse_affine(e.get("ItemTransform"));
+        if let Some(p) = &eps {
+            it.xf *= p.to_item;
+        }
         it.name = e.get("Name").filter(|n| *n != "$ID/").unwrap_or("").to_string();
         it.locked = e.get("Locked") == Some("true");
         it.hidden = e.get("Visible") == Some("false");
@@ -3082,6 +3111,11 @@ impl<'r> Importer<'r> {
                 it.fill = Fill::none();
                 it.stroke = Stroke::none();
             }
+            "EPSText" => {
+                if let Some(p) = eps {
+                    self.eps_text_frame(e, &mut it, p);
+                }
+            }
             _ => {
                 if let Some(g) = e.elements().find(|c| matches!(c.local(), "Image" | "PDF" | "EPS" | "ImportedPage" | "WMF" | "PICT" | "SVG")) {
                     it.content = self.graphic(g);
@@ -3103,7 +3137,7 @@ impl<'r> Importer<'r> {
                     // Page items pasted into this frame (Paste Into).
                     let kids: Vec<Arc<Item>> = e
                         .elements()
-                        .filter(|c| matches!(c.local(), "Rectangle" | "Oval" | "Polygon" | "GraphicLine" | "Group" | "TextFrame"))
+                        .filter(|c| matches!(c.local(), "Rectangle" | "Oval" | "Polygon" | "GraphicLine" | "Group" | "TextFrame" | "EPSText"))
                         .filter_map(|c| self.item(c, Affine::IDENTITY))
                         .map(Arc::new)
                         .collect();
@@ -3115,6 +3149,80 @@ impl<'r> Importer<'r> {
         }
         self.trace_contours(&mut it);
         Some(it)
+    }
+
+    /// An `EPSText`'s run as the story of its item's text frame (see [`crate::epstext`]). In
+    /// InDesign the run can't be edited; here it is ordinary text set as it prints: one line from
+    /// the baseline origin in the run's font, size and width, filled with the item's fill (and
+    /// stroked with its stroke, when it has one). The frame draws no fill or stroke of its own and
+    /// no other item's wrap moves its text.
+    fn eps_text_frame(&mut self, e: &El, it: &mut Item, p: crate::epstext::Placed) {
+        use designcraft_doc::{Align, Capitalization, FirstBaseline, Position};
+        let who = e.get("Self").unwrap_or("without an id");
+        let (family, style) = match self.ps_fonts.get(&p.run.font) {
+            Some(f) => f.clone(),
+            None => {
+                self.warnings.push(format!(
+                    "EPSText {who}: its font {} is not in the document's font list; family and style are read from the name",
+                    p.run.font
+                ));
+                match p.run.font.split_once('-') {
+                    Some((f, s)) if !f.is_empty() && !s.is_empty() => (f.to_string(), s.to_string()),
+                    _ => (p.run.font.clone(), "Regular".to_string()),
+                }
+            }
+        };
+        let fill = e.get("FillColor").map(|f| self.swatch_ref(f));
+        let fill_tint = tint(e.num("FillTint"));
+        let stroke = e.get("StrokeColor").map(|s| self.swatch_ref(s)).filter(|s| s != swatch::NONE);
+        let mut para = ParaFormat { style: designcraft_doc::NO_PARA_STYLE.into(), ..Default::default() };
+        let pa = &mut para.para;
+        pa.align = Some(Align::Left);
+        (pa.left_indent, pa.right_indent, pa.first_line_indent) = (Some(0.0), Some(0.0), Some(0.0));
+        (pa.space_before, pa.space_after) = (Some(0.0), Some(0.0));
+        pa.drop_cap_lines = Some(0);
+        pa.grid_align = Some(GridAlign::None);
+        pa.hyphenate = Some(false);
+        pa.list_type = Some(ListType::None);
+        let sid = StoryId(self.alloc());
+        let mut story = Story::with_text(sid, &p.run.text, para);
+        story.format_chars(0..p.run.text.len(), |f| {
+            f.style = st::NO_CHAR_STYLE.into();
+            let o = &mut f.over;
+            (o.font_family, o.font_style) = (Some(family.clone()), Some(style.clone()));
+            (o.size, o.h_scale, o.v_scale) = (Some(p.size), Some(p.h_scale), Some(1.0));
+            // The data holds one matrix and the text, no positions: plain advances, as a
+            // PostScript `show` sets them (whether InDesign kerns pasted type is not observed).
+            (o.kerning, o.tracking, o.ligatures) = (Some(Kerning::None), Some(0.0), Some(false));
+            (o.baseline_shift, o.skew) = (Some(0.0), Some(0.0));
+            (o.capitalization, o.position) = (Some(Capitalization::Normal), Some(Position::Normal));
+            (o.underline, o.strikethrough) = (Some(false), Some(false));
+            if let Some(f) = &fill {
+                o.fill = Some(f.clone());
+                o.fill_tint = fill_tint.or(Some(1.0));
+            }
+            // The item's fill prints as the text's (observed); its stroke is taken the same way,
+            // unobserved: the stroked items seen all hold blank text.
+            if let Some(s) = &stroke {
+                o.stroke = Some(s.clone());
+                o.stroke_tint = tint(e.num("StrokeTint")).or(Some(1.0));
+                o.stroke_weight = Some(e.num("StrokeWeight").filter(|w| w.is_finite() && *w >= 0.0).unwrap_or(1.0));
+            }
+        });
+        self.stories.insert(sid, story);
+        let key = format!("#epstext{}", sid.0);
+        self.story_ids.insert(key.clone(), sid);
+        let options = TextFrameOptions {
+            inset: [0.0; 4],
+            first_baseline: FirstBaseline::Fixed,
+            first_baseline_min: p.first_baseline(),
+            ignore_wrap: true,
+            ..Default::default()
+        };
+        it.content = Content::Text(TextFrame { story: sid, options });
+        it.fill = Fill::none();
+        it.stroke = Stroke::none();
+        self.ctx.threads.push((it.id, key, "n".into(), "n".into()));
     }
 
     /// Detect Edges and Alpha Channel contour wraps (on the frame or on its placed image) follow

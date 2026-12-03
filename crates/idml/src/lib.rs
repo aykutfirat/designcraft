@@ -23,6 +23,8 @@
 //! frame options (with column rules), text wrap, transparency (opacity, blend mode, drop shadow,
 //! feather, gradient feather, directional feather), images (embedded `Contents` or linked), stories with paragraph/character style ranges and local overrides, special
 //! characters and breaks, text threading, ruler and liquid guides, and stored page liquid rules.
+//! Type kept from pasted artwork (`EPSText`) becomes a text frame holding its run, placed and set
+//! as InDesign prints it (see `epstext`).
 //!
 //! ## TODO (ignored on import / not written on export)
 //! - Tables, footnotes, anchored/inline objects, notes, tracked changes, hyperlinks, index and
@@ -47,6 +49,7 @@
 
 mod arabic;
 mod cjk;
+mod epstext;
 mod export;
 mod import;
 mod names;
