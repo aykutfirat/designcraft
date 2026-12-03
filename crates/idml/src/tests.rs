@@ -2059,6 +2059,45 @@ fn frames_inherit_object_style_corners_and_text_frame_options() {
     assert_eq!((o.ignore_wrap, o.auto_size, o.auto_size_ref), (true, AutoSize::HeightOnly, 4));
 }
 
+/// InDesign gives the four named corners their own settings on a rectangle only: every corner of an
+/// open path or a polygon takes the top-left corner's setting, and an open path is rounded where it
+/// turns.
+#[test]
+fn shapes_other_than_rectangles_take_the_top_left_corner_everywhere() {
+    use designcraft_geom::PathEl;
+    use designcraft_geom::corners::CornerShape as C;
+    let path = |open: bool, pts: &[(f64, f64)]| {
+        let pts: String =
+            pts.iter().map(|(x, y)| format!(r#"<PathPointType Anchor="{x} {y}" LeftDirection="{x} {y}" RightDirection="{x} {y}"/>"#)).collect();
+        format!(
+            r#"<Properties><PathGeometry><GeometryPathType PathOpen="{open}"><PathPointArray>{pts}</PathPointArray></GeometryPathType></PathGeometry></Properties>"#
+        )
+    };
+    let others = |opt: &str| ["TopRight", "BottomLeft", "BottomRight"].map(|n| format!(r#"{n}CornerOption="{opt}" {n}CornerRadius="9""#)).join(" ");
+    let designmap = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Document xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging" DOMVersion="20.2" Self="d">
+<Story Self="s1"/>
+<Spread Self="sp1"><Page Self="p1"/>
+<Polygon Self="step" TopLeftCornerOption="RoundedCorner" TopLeftCornerRadius="9" {none}>{step}</Polygon>
+<TextFrame Self="tab" ParentStory="s1" TopLeftCornerOption="None" {round}>{tab}</TextFrame>
+</Spread>
+</Document>"#,
+        none = others("None"),
+        round = others("RoundedCorner"),
+        step = path(true, &[(0.0, 0.0), (0.0, 60.0), (80.0, 60.0)]),
+        tab = path(false, &[(0.0, 0.0), (70.0, 0.0), (70.0, 80.0), (60.0, 90.0), (10.0, 90.0), (0.0, 80.0)]),
+    );
+    let d = import_idml_with(&zip_files(&[("designmap.xml", &designmap)]), &|_| None).unwrap();
+    let (step, tab) = (&d.spreads[0].items[0], &d.spreads[0].items[1]);
+    assert_eq!(step.corners.corners.map(|c| (c.shape, c.size)), [(C::Rounded, 9.0); 4]);
+    let outline = designcraft_geom::corners::apply(&step.path, &step.corners);
+    assert_eq!(outline.elements().iter().filter(|e| matches!(e, PathEl::CurveTo(..))).count(), 1, "{outline:?}");
+    assert!(!outline.elements().iter().any(|e| matches!(e, PathEl::ClosePath)));
+    // The tab's top-left corner is square, so all its corners are; its other settings apply to none.
+    assert!(tab.corners.is_none(), "{:?}", tab.corners);
+}
+
 /// InDesign's designmap lists layers back to front; `Document::layers[0]` is the front layer.
 #[test]
 fn layers_import_and_export_in_stacking_order() {

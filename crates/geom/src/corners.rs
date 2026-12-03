@@ -1,8 +1,9 @@
 //! Live corner options (Object → Corner Options): rounded, inverse rounded, inset, bevel, fancy.
 //!
-//! Corners are applied at render time to the corner points of a closed path (where its direction
-//! turns), so the frame keeps its simple editable geometry (as in InDesign). Curved sides stay
-//! curved: a corner where an arc meets a line trims the arc along its length.
+//! Corners are applied at render time to the corner points of a path (where its direction turns),
+//! so the frame keeps its simple editable geometry (as in InDesign). An open path's corners are its
+//! inner points where it turns; its two ends are not corners. Curved sides stay curved: a corner
+//! where an arc meets a line trims the arc along its length.
 
 use kurbo::{BezPath, CubicBez, ParamCurve, ParamCurveArclen, Point, Vec2};
 use serde::{Deserialize, Serialize};
@@ -64,9 +65,10 @@ impl CornerOptions {
     }
 }
 
-/// Apply corner options to `path`. Corners are applied to the corner points of closed subpaths
-/// (where the incoming and outgoing directions differ, curved sides included); smooth points are
-/// kept. Anchor `i` of every subpath uses `opts.corners[i % 4]`.
+/// Apply corner options to `path`. Corners are applied to the corner points of every subpath
+/// (where the incoming and outgoing directions differ, curved sides included), open subpaths too
+/// (InDesign rounds an open path's turns; its ends stay as they are); smooth points are kept.
+/// Anchor `i` of every subpath uses `opts.corners[i % 4]`.
 pub fn apply(path: &PathData, opts: &CornerOptions) -> BezPath {
     if opts.is_none() {
         return path.to_bezpath();
@@ -100,21 +102,25 @@ fn is_corner(prev: &CubicBez, next: &CubicBez) -> bool {
 
 fn apply_subpath(sp: &SubPath, opts: &CornerOptions, out: &mut BezPath) {
     let n = sp.anchors.len();
-    if !sp.closed || n < 2 {
+    // An open path has no segment back to its first anchor, and a corner only between two segments.
+    if n < 2 || (!sp.closed && n < 3) {
         sp.to_bezpath_into(out);
         return;
     }
+    let count = if sp.closed { n } else { n - 1 };
     // Segment `i` runs from anchor `i` to anchor `i + 1`; the corner at anchor `i` joins segments
     // `i - 1` and `i`, and takes at most half of each.
-    let segs: Vec<CubicBez> = (0..n).map(|i| sp.segment(i)).collect();
-    let lines: Vec<bool> = (0..n).map(|i| sp.segment_is_line(i)).collect();
+    let segs: Vec<CubicBez> = (0..count).map(|i| sp.segment(i)).collect();
+    let lines: Vec<bool> = (0..count).map(|i| sp.segment_is_line(i)).collect();
     // Straight sides are measured (and trimmed below) exactly; curves by arc length.
     let lens: Vec<f64> = segs.iter().zip(&lines).map(|(c, line)| if *line { (c.p3 - c.p0).hypot() } else { c.arclen(ARC_ACCURACY) }).collect();
     let size: Vec<f64> = (0..n)
         .map(|i| {
             let c = opts.corners[i % 4];
             let prev = (i + n - 1) % n;
-            if c.is_none() || !is_corner(&segs[prev], &segs[i]) {
+            // An open path's ends join one segment only.
+            let (Some(a), Some(b)) = (segs.get(prev), segs.get(i)) else { return 0.0 };
+            if c.is_none() || (!sp.closed && i == 0) || !is_corner(a, b) {
                 return 0.0;
             }
             c.size.min(lens[prev] / 2.0).min(lens[i] / 2.0).max(0.0)
@@ -125,7 +131,7 @@ fn apply_subpath(sp: &SubPath, opts: &CornerOptions, out: &mut BezPath) {
         return;
     }
     // Each segment without the parts its corners take.
-    let trimmed: Vec<CubicBez> = (0..n)
+    let trimmed: Vec<CubicBez> = (0..count)
         .map(|i| {
             let (s0, s1) = (size[i], size[(i + 1) % n]);
             if lines[i] {
@@ -140,24 +146,28 @@ fn apply_subpath(sp: &SubPath, opts: &CornerOptions, out: &mut BezPath) {
         })
         .collect();
     out.move_to(trimmed[0].p0);
-    for i in 0..n {
+    for i in 0..count {
         let seg = &trimmed[i];
         if lines[i] {
             out.line_to(seg.p3);
         } else {
             out.curve_to(seg.p1, seg.p2, seg.p3);
         }
-        // The corner at the segment's end, from where this segment stops to where the next starts.
+        // The corner at the segment's end, from where this segment stops to where the next starts
+        // (none after an open path's last segment).
         let j = (i + 1) % n;
-        let next = &trimmed[j];
-        if size[j] > 0.0 {
+        if size[j] > 0.0
+            && let Some(next) = trimmed.get(j)
+        {
             match (end_dir(seg).or_else(|| end_dir(&segs[i])), start_dir(next).or_else(|| start_dir(&segs[j]))) {
                 (Some(ta), Some(tb)) => corner_shape(out, opts.corners[j % 4].shape, sp.anchors[j].p, seg.p3, next.p0, -ta, tb, size[j]),
                 _ => out.line_to(next.p0),
             }
         }
     }
-    out.close_path();
+    if sp.closed {
+        out.close_path();
+    }
 }
 
 /// The outline of rectangle `r` with the edges in `edges` (top, right, bottom, left) and the
@@ -390,5 +400,24 @@ mod tests {
         let bp = apply(&r, &CornerOptions::uniform(CornerShape::Bevel, 100.0));
         // Bevel at half edges gives a diamond: area 50.
         assert!((bp.area().abs() - 50.0).abs() < 1e-6);
+    }
+
+    /// InDesign rounds an open path where it turns and leaves its two ends as they are.
+    #[test]
+    fn open_paths_round_their_turns_and_keep_their_ends() {
+        let pts = [Point::new(0.0, 0.0), Point::new(0.0, 100.0), Point::new(100.0, 100.0)];
+        let open = |pts: &[Point]| PathData::new(vec![SubPath::new(pts.iter().map(|p| crate::path::Anchor::corner(*p)).collect(), false)]);
+        let bp = apply(&open(&pts), &CornerOptions::uniform(CornerShape::Rounded, 20.0));
+        let els = bp.elements();
+        assert_eq!(els.iter().filter(|e| matches!(e, kurbo::PathEl::CurveTo(..))).count(), 1, "{els:?}");
+        assert!(!els.iter().any(|e| matches!(e, kurbo::PathEl::ClosePath)), "{els:?}");
+        assert_eq!(els.first(), Some(&kurbo::PathEl::MoveTo(pts[0])));
+        assert_eq!(els.last(), Some(&kurbo::PathEl::LineTo(pts[2])));
+        // The turn is cut 20 pt back along both sides and rounded off.
+        assert!(nearest(&bp, Point::new(0.0, 80.0)) < 1e-6 && nearest(&bp, Point::new(20.0, 100.0)) < 1e-6);
+        assert!(nearest(&bp, pts[1]) > 8.0, "{}", nearest(&bp, pts[1]));
+        // A single line has no turn.
+        let line = open(&pts[..2]);
+        assert_eq!(apply(&line, &CornerOptions::uniform(CornerShape::Rounded, 20.0)), line.to_bezpath());
     }
 }

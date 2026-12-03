@@ -3005,13 +3005,19 @@ impl<'r> Importer<'r> {
             }
         }
         // Corners: each corner's shape and radius come from the item, then its object style chain;
-        // at each level a per-corner attribute wins over the legacy all-corners one.
+        // at each level a per-corner attribute wins over the legacy all-corners one. InDesign gives
+        // the four named corners their own settings on a rectangular shape only (one closed path of
+        // four straight sides); every corner of any other shape (an open path, a polygon, a side
+        // that curves) takes the top-left corner's setting.
         if tag != "Group" {
             let levels: Vec<&El> = std::iter::once(e).chain(self.object_style_chain(e)).collect();
             let corner =
                 |n: &str, what: &str| levels.iter().find_map(|s| s.get(&format!("{n}Corner{what}")).or_else(|| s.get(&format!("Corner{what}"))));
+            let rectangular =
+                matches!(it.path.subpaths.as_slice(), [sp] if sp.closed && sp.anchors.len() == 4 && (0..4).all(|i| sp.segment_is_line(i)));
+            let names = if rectangular { crate::export::quadrant_names(&it.path) } else { None }.unwrap_or(["TopLeft"; 4]);
             let mut corners = CornerOptions::default();
-            for (i, n) in crate::export::corner_names(&it.path).iter().enumerate() {
+            for (i, n) in names.iter().enumerate() {
                 let shape = corner(n, "Option").map(names::corner_in).unwrap_or_default();
                 let size = corner(n, "Radius").and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(INDESIGN_CORNER_SIZE);
                 corners.corners[i] = Corner { shape, size };

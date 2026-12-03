@@ -3220,14 +3220,18 @@ fn path_geometry(path: &PathData) -> El {
 
 /// IDML corner names for anchors 0..4 of a path (by position on its bounding box).
 pub(crate) fn corner_names(path: &PathData) -> [&'static str; 4] {
-    let default = ["TopLeft", "TopRight", "BottomRight", "BottomLeft"];
-    let Some(sp) = path.subpaths.first() else { return default };
+    quadrant_names(path).unwrap_or(["TopLeft", "TopRight", "BottomRight", "BottomLeft"])
+}
+
+/// The IDML corner name of each anchor of a path whose first subpath has four anchors, one in each
+/// quarter of its bounding box; none for any other path.
+pub(crate) fn quadrant_names(path: &PathData) -> Option<[&'static str; 4]> {
+    let sp = path.subpaths.first()?;
     if sp.anchors.len() != 4 {
-        return default;
+        return None;
     }
-    let Some(b) = path.bounds() else { return default };
-    let c = b.center();
-    let mut out = default;
+    let c = path.bounds()?.center();
+    let mut out = ["TopLeft"; 4];
     let mut seen = HashSet::new();
     for (i, a) in sp.anchors.iter().enumerate() {
         let n = match (a.p.y < c.y, a.p.x < c.x) {
@@ -3237,11 +3241,11 @@ pub(crate) fn corner_names(path: &PathData) -> [&'static str; 4] {
             (false, true) => "BottomLeft",
         };
         if !seen.insert(n) {
-            return default;
+            return None;
         }
         out[i] = n;
     }
-    out
+    Some(out)
 }
 
 fn format_name(mime: &str) -> &'static str {
