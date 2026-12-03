@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use designcraft_doc::{CharAttrs, Document, Story};
+use designcraft_doc::{CharAttrs, Document, Story, Styles};
 use designcraft_fonts::FontSource;
 use serde_json::{Value, json};
 
@@ -21,7 +21,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Find/Replace Font…",
             ["Type"],
             None,
-            "{family, style?, toFamily, toStyle?, redefineStyles?: true} — replaces the font in text and (by default) in paragraph and character styles",
+            "{family, style?, toFamily, toStyle?, redefineStyles?: true} — replaces the font in text and (by default) in paragraph and character styles; a style is matched by its font with what it inherits through Based On, and every other style and all other text keep the font they had, so a family can be replaced one style at a time in any order",
             has_doc,
             replace
         ),
@@ -128,18 +128,105 @@ pub(super) fn used_fonts(d: &Document) -> Vec<UsedFont> {
     out
 }
 
-/// Replace the font in a sparse attribute set (only where the family is set); true when it changed.
-fn swap(a: &mut CharAttrs, family: &str, style: Option<&str>, to_family: &str, to_style: Option<&str>) -> bool {
-    let fam_ok = a.font_family.as_deref().is_some_and(|f| f.eq_ignore_ascii_case(family));
-    let style_ok = style.is_none_or(|s| a.font_style.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(s)));
-    if !fam_ok || !style_ok {
-        return false;
+/// Sets a style's own font family and style where given; true when either was set.
+fn set_font(a: &mut CharAttrs, family: Option<String>, style: Option<String>) -> bool {
+    let changed = family.is_some() || style.is_some();
+    if let Some(f) = family {
+        a.font_family = Some(f);
     }
-    a.font_family = Some(to_family.to_string());
-    if let Some(ts) = to_style {
-        a.font_style = Some(ts.to_string());
+    if let Some(s) = style {
+        a.font_style = Some(s);
     }
-    true
+    changed
+}
+
+/// The length of a character style's Based On chain (cycle-safe): a style comes after every style
+/// it is based on when styles are sorted by it.
+fn char_depth(st: &Styles, name: &str) -> usize {
+    let mut seen: Vec<&str> = Vec::new();
+    let mut cur = st.char_style(name);
+    while let Some(cs) = cur {
+        if seen.len() >= 32 || seen.contains(&cs.name.as_str()) {
+            break;
+        }
+        seen.push(cs.name.as_str());
+        cur = cs.based_on.as_deref().and_then(|b| st.char_style(b));
+    }
+    seen.len()
+}
+
+/// What a font replacement changes: the font it finds and the one it puts in its place.
+struct Replacement<'a> {
+    family: &'a str,
+    /// Only this style of the family, when given.
+    style: Option<&'a str>,
+    to_family: &'a str,
+    to_style: Option<&'a str>,
+    db: &'a designcraft_fonts::ScopedFonts<'a>,
+}
+
+impl Replacement<'_> {
+    /// Is a font with this family and style (None: a character style that leaves it to the
+    /// paragraph) the one replaced?
+    fn finds(&self, family: &str, style: Option<&str>) -> bool {
+        family.eq_ignore_ascii_case(self.family) && self.style.is_none_or(|s| style.is_some_and(|x| x.eq_ignore_ascii_case(s)))
+    }
+
+    /// The replacement's style for a replaced style: the one asked for, or the family's nearest.
+    fn style_for(&self, style: &str) -> String {
+        self.to_style.map_or_else(|| self.db.face(self.to_family, style).style.clone(), str::to_string)
+    }
+
+    /// The font a style or run should have: the replacement when it had the replaced font, else
+    /// the font it had.
+    fn target(&self, family: &str, style: &str) -> (String, String) {
+        if self.finds(family, Some(style)) { (self.to_family.to_string(), self.style_for(style)) } else { (family.to_string(), style.to_string()) }
+    }
+
+    /// Redefines paragraph and character styles: a style whose font, with what it inherits
+    /// through Based On, is the replaced one gets the replacement, and every other style keeps the
+    /// font it had. So a style that sets only a font style ("900") is matched by the family its
+    /// parent gives it, and a style whose parent is replaced but that had another font keeps it,
+    /// whatever order the styles of a family are replaced in. Parents go first, so a style its
+    /// parent's change already covers is left as it is. Returns the styles changed.
+    fn redefine(&self, st: &mut Styles, was: &Styles) -> usize {
+        let mut changed = 0;
+        let mut order: Vec<(usize, String)> = was.paragraph.iter().map(|ps| (was.para_chain(&ps.name).len(), ps.name.clone())).collect();
+        order.sort_by_key(|(depth, _)| *depth);
+        let mut seen = std::collections::BTreeSet::new();
+        for (_, name) in order {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let old = was.resolve_para_style(&name).1;
+            let (family, style) = self.target(&old.font_family, &old.font_style);
+            let now = st.resolve_para_style(&name).1;
+            let Some(ps) = st.para_mut(&name) else { continue };
+            changed +=
+                usize::from(set_font(&mut ps.chars, (now.font_family != family).then_some(family), (now.font_style != style).then_some(style)));
+        }
+        // A character style sets only what its chain sets: one that sets no family or no style
+        // takes it from the paragraph, and still does after the replacement.
+        let mut order: Vec<(usize, String)> = was.character.iter().map(|cs| (char_depth(was, &cs.name), cs.name.clone())).collect();
+        order.sort_by_key(|(depth, _)| *depth);
+        let mut seen = std::collections::BTreeSet::new();
+        for (_, name) in order {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let old = was.char_style_attrs(&name);
+            let Some(old_family) = old.font_family.as_deref() else { continue };
+            let found = self.finds(old_family, old.font_style.as_deref());
+            let family = if found { self.to_family.to_string() } else { old_family.to_string() };
+            let style = old.font_style.as_deref().map(|s| if found { self.style_for(s) } else { s.to_string() });
+            let now = st.char_style_attrs(&name);
+            let family = (now.font_family.as_deref() != Some(family.as_str())).then_some(family);
+            let style = style.filter(|s| now.font_style.as_deref() != Some(s.as_str()));
+            let Some(cs) = st.char_style_mut(&name) else { continue };
+            changed += usize::from(set_font(&mut cs.chars, family, style));
+        }
+        changed
+    }
 }
 
 fn replace(s: &mut Session, p: &Value) -> Result<Value> {
@@ -163,11 +250,26 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
     let to_family = resolved.family.clone();
     let to_style = (to_style.is_some() || style.is_some()).then(|| resolved.style.clone());
     let styles_too = p.get("redefineStyles").and_then(Value::as_bool).unwrap_or(true);
+    let rep = Replacement { family: &family, style: style.as_deref(), to_family: &to_family, to_style: to_style.as_deref(), db: &db };
     s.edit(|d, _| {
         let mut changed = 0usize;
-        // Resolve text against the original styles before redefining them. Font family and
-        // style can be inherited independently through paragraph and character formatting.
+        // Text is matched by the font it had with the original styles; the styles are redefined
+        // first, so text that takes the replacement from its redefined style needs no override.
         let original_styles = d.styles.clone();
+        if styles_too {
+            let st = d.styles_mut();
+            changed += rep.redefine(st, &original_styles);
+            for f in &mut st.composite_fonts {
+                for e in &mut f.entries {
+                    if rep.finds(&e.family, Some(&e.style)) {
+                        e.family.clone_from(&to_family);
+                        e.style = db.face(&to_family, to_style.as_deref().unwrap_or(&e.style)).style.clone();
+                        changed += 1;
+                    }
+                }
+            }
+        }
+        let styles = d.styles.clone();
         let ids: Vec<_> = d.stories.keys().copied().collect();
         for sid in ids {
             let Some(st) = d.story_mut(sid) else { continue };
@@ -176,7 +278,8 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
                 let mut ranges = Vec::new();
                 for (pi, paragraph) in st.para_ranges().iter().enumerate() {
                     let Some(format) = st.paras.get(pi) else { continue };
-                    let (_, base) = original_styles.resolve_para(format);
+                    let (_, was_base) = original_styles.resolve_para(format);
+                    let (_, now_base) = styles.resolve_para(format);
                     for (run, format) in st.runs() {
                         let start = run.start.max(paragraph.start);
                         // An empty paragraph still uses its paragraph-break character's font.
@@ -188,41 +291,31 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
                         if start >= end {
                             continue;
                         }
-                        let effective = original_styles.resolve_char(&base, format);
-                        if effective.font_family.eq_ignore_ascii_case(&family)
-                            && style.as_ref().is_none_or(|s| effective.font_style.eq_ignore_ascii_case(s))
-                        {
-                            ranges.push((start..end, db.face(&to_family, to_style.as_deref().unwrap_or(&effective.font_style)).style.clone()));
+                        // Text with the replaced font gets the replacement, and other text keeps its
+                        // font where a redefined style would change it.
+                        let was = original_styles.resolve_char(&was_base, format);
+                        let (family, style) = rep.target(&was.font_family, &was.font_style);
+                        let now = styles.resolve_char(&now_base, format);
+                        let family = (now.font_family != family).then_some(family);
+                        let style = (now.font_style != style).then_some(style);
+                        if family.is_some() || style.is_some() {
+                            ranges.push((start..end, family, style));
                         }
                     }
                 }
-                for (range, replacement_style) in ranges {
+                for (range, family, style) in ranges {
                     st.format_chars(range, |format| {
-                        format.over.font_family = Some(to_family.clone());
-                        format.over.font_style = Some(replacement_style.clone());
+                        if let Some(f) = &family {
+                            format.over.font_family = Some(f.clone());
+                        }
+                        if let Some(s) = &style {
+                            format.over.font_style = Some(s.clone());
+                        }
                     });
                     changed += 1;
                 }
                 pending.extend(st.tables.values_mut().flat_map(|t| Arc::make_mut(t).cells.iter_mut().map(|c| &mut c.text)));
                 pending.extend(st.notes.iter_mut().chain(&mut st.endnotes).map(|n| &mut Arc::make_mut(n).text));
-            }
-        }
-        if styles_too {
-            let st = d.styles_mut();
-            for ps in &mut st.paragraph {
-                changed += swap(&mut ps.chars, &family, style.as_deref(), &to_family, to_style.as_deref()) as usize;
-            }
-            for cs in &mut st.character {
-                changed += swap(&mut cs.chars, &family, style.as_deref(), &to_family, to_style.as_deref()) as usize;
-            }
-            for f in &mut st.composite_fonts {
-                for e in &mut f.entries {
-                    if e.family.eq_ignore_ascii_case(&family) && style.as_ref().is_none_or(|s| e.style.eq_ignore_ascii_case(s)) {
-                        e.family.clone_from(&to_family);
-                        e.style = db.face(&to_family, to_style.as_deref().unwrap_or(&e.style)).style.clone();
-                        changed += 1;
-                    }
-                }
             }
         }
         Ok(json!({"changed": changed}))
@@ -277,6 +370,80 @@ mod tests {
         let r = s.execute("font.replace", &json!({"family": "Nonexistent Sans", "toFamily": avail})).unwrap();
         assert_eq!(r["changed"], 1);
         assert_eq!(s.doc().unwrap().doc.styles.para("Odd").unwrap().chars.font_family.as_deref(), Some(avail.as_str()));
+    }
+
+    /// A style that sets only a font style ("900") and takes its family from the style it is
+    /// based on is matched by that family; replacing a family one style at a time leaves every
+    /// other style on the font it had, so the order of the replacements doesn't matter; and text
+    /// that takes the replacement from its redefined style gets no local override.
+    #[test]
+    fn replacing_a_family_style_by_style_follows_based_on_chains() {
+        let run = |order: [(&str, &str); 2]| {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({})).unwrap();
+            for (name, based, chars) in [
+                ("Parent", None, json!({"fontFamily": "Missing Slab", "fontStyle": "1000"})),
+                ("Child", Some("Parent"), json!({"fontStyle": "900"})),
+                ("Grandchild", Some("Child"), json!({"size": 14})),
+                ("Renamed", Some("Parent"), json!({"fontFamily": "Missing Slab"})),
+            ] {
+                s.execute("style.paragraph.create", &json!({"name": name, "basedOn": based, "chars": chars})).unwrap();
+            }
+            for (name, based, chars) in [
+                ("Base", None, json!({"fontFamily": "Missing Slab", "fontStyle": "900"})),
+                ("Derived", Some("Base"), json!({"size": 14})),
+                ("Light", Some("Base"), json!({"fontStyle": "300"})),
+                ("StyleOnly", None, json!({"fontStyle": "900"})),
+            ] {
+                s.execute("style.character.create", &json!({"name": name, "basedOn": based, "chars": chars})).unwrap();
+            }
+            let r = s.execute("frame.create", &json!({"rect": [72, 72, 400, 300], "content": "text", "text": "Heading"})).unwrap();
+            let sid = s.doc().unwrap().doc.item(designcraft_doc::ItemId(r["id"].as_u64().unwrap())).unwrap().text_frame().unwrap().story;
+            s.execute("text.select", &json!({"story": sid.0, "anchor": 0, "focus": 7})).unwrap();
+            s.execute("style.paragraph.apply", &json!({"name": "Grandchild"})).unwrap();
+            for (from, to) in order {
+                s.execute("font.replace", &json!({"family": "Missing Slab", "style": from, "toFamily": "Source Serif 4", "toStyle": to})).unwrap();
+            }
+            let d = &s.doc().unwrap().doc;
+            let para = |n: &str| {
+                let c = d.styles.resolve_para_style(n).1;
+                (c.font_family, c.font_style)
+            };
+            let chars = |n: &str| {
+                let c = d.styles.char_style_attrs(n);
+                (c.font_family, c.font_style)
+            };
+            let serif = |style: &str| ("Source Serif 4".to_string(), style.to_string());
+            assert_eq!(para("Parent"), serif("Semibold"));
+            assert_eq!(para("Child"), serif("Bold"));
+            assert_eq!(para("Grandchild"), serif("Bold"));
+            assert_eq!(para("Renamed"), serif("Semibold"));
+            let some = |(f, s): (String, String)| (Some(f), Some(s));
+            assert_eq!(chars("Base"), some(serif("Bold")));
+            assert_eq!(chars("Derived"), some(serif("Bold")));
+            // Not replaced: a style of the family nobody asked for, and a style that sets no family.
+            assert_eq!(chars("Light"), (Some("Missing Slab".to_string()), Some("300".to_string())));
+            assert_eq!(chars("StyleOnly"), (None, Some("900".to_string())));
+            // Styles their parent's change covers set no font of their own.
+            let own = |c: &CharAttrs| (c.font_family.clone(), c.font_style.clone());
+            assert_eq!(own(&d.styles.para("Grandchild").unwrap().chars), (None, None));
+            assert_eq!(own(&d.styles.char_style("Derived").unwrap().chars), (None, None));
+            // The text takes Source Serif 4 Bold from its style, with no local font.
+            let story = d.story(sid).unwrap();
+            assert!(story.runs().all(|(_, f)| f.over.font_family.is_none() && f.over.font_style.is_none()));
+            let st = s.doc().unwrap();
+            let cs = s.cache.get(&st.doc, sid, None);
+            let faces: Vec<_> =
+                cs.frames.iter().flat_map(|f| &f.lines).flat_map(|l| &l.glyphs).filter(|g| g.visible && g.len > 0).map(|g| g.face.get()).collect();
+            assert!(!faces.is_empty() && faces.iter().all(|f| f.family == "Source Serif 4" && f.style == "Bold"));
+            d.styles.clone()
+        };
+        let one = run([("1000", "Semibold"), ("900", "Bold")]);
+        let other = run([("900", "Bold"), ("1000", "Semibold")]);
+        assert_eq!(
+            one.paragraph.iter().map(|p| (&p.name, &p.chars)).collect::<Vec<_>>(),
+            other.paragraph.iter().map(|p| (&p.name, &p.chars)).collect::<Vec<_>>()
+        );
     }
 
     /// InDesign names a family installed in several formats `Family (OTF)`; the plain family
