@@ -296,6 +296,17 @@ fn cjk_break(a: &Glyph, b: &Glyph, sp: &Spacing) -> bool {
     cjk_pair(a, b, sp.korean_char_breaks) && kinsoku_allows(a.ch, b.ch)
 }
 
+/// May a line break after `g`, before `next` (not a space), at no cost: after an en or em dash or
+/// a slash; after an ellipsis before a letter or digit (InDesign breaks "now…then" after the
+/// ellipsis, as Unicode's line breaking allows, but never before it nor before closing
+/// punctuation); where CJK text or the paragraph's kinsoku set allows. Hard hyphens break too,
+/// flagged (see [`items`]).
+fn breaks_after(g: &Glyph, next: &Glyph, sp: &Spacing) -> bool {
+    matches!(g.ch, '\u{2013}' | '\u{2014}' | '/')
+        || (g.ch == '\u{2026}' && next.ch.is_alphanumeric())
+        || g.break_after.unwrap_or_else(|| cjk_break(g, next, sp))
+}
+
 pub fn is_forced(c: char) -> bool {
     use designcraft_doc::story::*;
     c == FORCED_LINE_BREAK || is_break_char(c)
@@ -449,7 +460,7 @@ fn items(glyphs: &[Glyph], hyph_after: &[bool], emergency_after: &[bool], sp: &S
                 p.hang = right_hang(g, sp);
                 p.edge_elastic = crate::mojikumi::end_elastic(g, sp.justify, sp.kinsoku_priority != 3);
                 push_inword(&mut it, &mut ig, p, i + 1, sp);
-            } else if matches!(g.ch, '\u{2013}' | '\u{2014}' | '/') || g.break_after.unwrap_or_else(|| cjk_break(g, &glyphs[i + 1], sp)) {
+            } else if breaks_after(g, &glyphs[i + 1], sp) {
                 let mut p = Item::penalty(0.0, 0.0, false);
                 p.hang = right_hang(g, sp);
                 p.edge_elastic = crate::mojikumi::end_elastic(g, sp.justify, sp.kinsoku_priority != 3);
@@ -946,9 +957,7 @@ pub fn greedy(
             x += adv;
             shrink += sp.box_elastic(g).1.iter().sum::<f64>();
             if i + 1 < n && !glyphs[i + 1].is_space() && !g.no_break && g.break_after != Some(false) {
-                if matches!(g.ch, '-' | '\u{2010}' | '\u{2013}' | '\u{2014}' | '/')
-                    || g.break_after.unwrap_or_else(|| cjk_break(g, &glyphs[i + 1], sp))
-                {
+                if matches!(g.ch, '-' | '\u{2010}') || breaks_after(g, &glyphs[i + 1], sp) {
                     last_ok = Some((i + 1, false));
                     if x - hang_r <= w + FIT_EPS {
                         last_natural = last_ok;

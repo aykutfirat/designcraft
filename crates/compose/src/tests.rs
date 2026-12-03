@@ -1148,6 +1148,55 @@ fn optical_kerning_leaves_dash_pairs_alone() {
     }
 }
 
+/// The first line's break when `text` is set `width` wide, for each composer.
+fn second_line_starts(text: &str, width: f64) -> Vec<(Composer, Option<usize>)> {
+    [Composer::Paragraph, Composer::SingleLine]
+        .into_iter()
+        .map(|composer| {
+            let para = ParaAttrs { composer: Some(composer), ..Default::default() };
+            let (d, sid, _) = doc_with(text, Rect::new(0.0, 0.0, width, 200.0), para);
+            let cs = compose_story(&d, sid, &ComposeOptions::default());
+            (composer, all_lines(&cs).get(1).map(|l| l.range.start))
+        })
+        .collect()
+}
+
+/// The right edge of the glyphs before story byte `byte`, set on one wide line.
+fn right_edge(text: &str, byte: usize) -> f64 {
+    let (d, sid, _) = doc_with(text, Rect::new(0.0, 0.0, 2000.0, 200.0), ParaAttrs::default());
+    let cs = compose_story(&d, sid, &ComposeOptions::default());
+    let line = all_lines(&cs)[0];
+    line.glyphs.iter().filter(|g| g.byte < byte).map(|g| g.x + g.adv).fold(0.0, f64::max) - line.x0
+}
+
+/// An ellipsis with a word straight after it ("it…then") is a place to break, after the ellipsis
+/// (InDesign breaks there, as Unicode's line breaking allows); never before it, and not before
+/// closing punctuation.
+#[test]
+fn a_line_may_break_after_an_ellipsis_before_a_word() {
+    let text = "Wait for it\u{2026}then look again";
+    let after = text.find('\u{2026}').unwrap() + '\u{2026}'.len_utf8();
+    let it = text.find(" it").unwrap() + 1;
+    // "Wait for it…" fits, "Wait for it…then" doesn't.
+    let width = (right_edge(text, after) + right_edge(text, text.find(" look").unwrap())) / 2.0;
+    for (composer, start) in second_line_starts(text, width) {
+        assert_eq!(start, Some(after), "{composer:?}");
+    }
+    // "Wait for it" fits, "Wait for it…" doesn't: the ellipsis stays with its word.
+    let width = (right_edge(text, it + 2) + right_edge(text, after)) / 2.0;
+    for (composer, start) in second_line_starts(text, width) {
+        assert_eq!(start, Some(it), "{composer:?}");
+    }
+    // Before closing punctuation it is no place to break.
+    for close in [")", "\u{201D}", ",", "!"] {
+        let text = format!("Wait for it\u{2026}{close}then look again");
+        let width = (right_edge(&text, after) + right_edge(&text, after + close.len())) / 2.0;
+        for (composer, start) in second_line_starts(&text, width) {
+            assert_eq!(start, Some(it), "{close:?} {composer:?}");
+        }
+    }
+}
+
 #[test]
 fn hyphen_limit_is_a_hard_constraint() {
     let text = CORPUS.join(" ");
