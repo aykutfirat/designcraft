@@ -1957,6 +1957,15 @@ impl<'a> Ex<'a> {
         el.set("GapTint", pct(s.gap_tint as f64));
         el.set("OverprintStroke", bool_s(s.overprint));
         el.set("OverprintGap", bool_s(s.gap_overprint));
+        if let designcraft_doc::StrokeType::Dashed { pattern } = &s.kind
+            && !pattern.is_empty()
+        {
+            el.set("StrokeDashAndGap", pattern.iter().map(|x| num(*x)).collect::<Vec<_>>().join(" "));
+        }
+        if matches!(s.kind, designcraft_doc::StrokeType::Dashed { .. } | designcraft_doc::StrokeType::Dotted) {
+            // Always said: InDesign fits an unset stroke's dashes to its corners.
+            el.set("StrokeCornerAdjustment", names::corner_adjust_out(s.corner_adjust));
+        }
     }
 
     // ---------- spreads ----------

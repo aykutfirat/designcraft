@@ -261,7 +261,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Stroke",
             [],
             None,
-            "{swatch?, tint?, weight?, align?: center|inside|outside, type?: {kind:…}, cap?: butt|round|projecting, join?: miter|round|bevel, miterLimit?, start?, end?: none|simple|simpleWide|triangle|triangleWide|barbed|curved|circle|circleSolid|square|squareSolid|bar, gapSwatch?, gapTint?, gapOverprint?: bool, ids?}",
+            "{swatch?, tint?, weight?, align?: center|inside|outside, type?: {kind:…}, cap?: butt|round|projecting, join?: miter|round|bevel, miterLimit?, start?, end?: none|simple|simpleWide|triangle|triangleWide|barbed|curved|circle|circleSolid|square|squareSolid|bar, gapSwatch?, gapTint?, gapOverprint?: bool, cornerAdjust?: none|dashes|gaps|dashesAndGaps, ids?}",
             has_doc,
             |s, p| {
                 for key in ["swatch", "gapSwatch"] {
@@ -316,7 +316,7 @@ pub fn specs() -> Vec<CommandSpec> {
                         if let Some(v) = p2.get("gapOverprint").and_then(Value::as_bool) {
                             st.gap_overprint = v;
                         }
-                        for (k, apply) in [("align", 0), ("type", 1), ("cap", 2), ("join", 3), ("start", 4), ("end", 5)] {
+                        for (k, apply) in [("align", 0), ("type", 1), ("cap", 2), ("join", 3), ("start", 4), ("end", 5), ("cornerAdjust", 6)] {
                             if let Some(v) = p2.get(k).cloned() {
                                 let _ = match apply {
                                     0 => serde_json::from_value(v).map(|x| st.align = x),
@@ -324,7 +324,8 @@ pub fn specs() -> Vec<CommandSpec> {
                                     2 => serde_json::from_value(v).map(|x| st.cap = x),
                                     3 => serde_json::from_value(v).map(|x| st.join = x),
                                     4 => serde_json::from_value(v).map(|x| st.start = x),
-                                    _ => serde_json::from_value(v).map(|x| st.end = x),
+                                    5 => serde_json::from_value(v).map(|x| st.end = x),
+                                    _ => serde_json::from_value(v).map(|x| st.corner_adjust = x),
                                 };
                             }
                         }
@@ -3775,6 +3776,26 @@ mod step_repeat_tests {
 
         s.execute("selection.set", &json!({"ids": [locked.0]})).unwrap();
         assert!(s.execute("object.swapFillStroke", &json!({})).is_err(), "nothing unlocked to change");
+    }
+
+    #[test]
+    fn stroke_corners_fit_dashes_by_command() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        let id = ItemId(s.execute("frame.create", &json!({"rect": [0, 0, 48, 48]})).unwrap()["id"].as_u64().unwrap());
+        let stroke = |s: &Session| s.doc().unwrap().doc.item(id).unwrap().stroke.clone();
+        let dashed = json!({"kind": "dashed", "pattern": [6.0]});
+        s.execute("object.stroke", &json!({"ids": [id.0], "swatch": "[Black]", "weight": 2, "type": dashed})).unwrap();
+        assert_eq!(stroke(&s).corner_adjust, designcraft_doc::CornerAdjust::None);
+        s.execute("object.stroke", &json!({"ids": [id.0], "cornerAdjust": "dashesAndGaps"})).unwrap();
+        let st = stroke(&s);
+        assert_eq!(st.corner_adjust, designcraft_doc::CornerAdjust::DashesAndGaps);
+        let path = s.doc().unwrap().doc.item(id).unwrap().path.to_bezpath();
+        let fitted = st.fitted_dashes(&st.kind, &path).unwrap();
+        // Four 12 pt periods a side: three dashes inside each and one across each corner.
+        assert_eq!(fitted.elements().iter().filter(|e| matches!(e, designcraft_geom::PathEl::MoveTo(_))).count(), 16);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(stroke(&s).corner_adjust, designcraft_doc::CornerAdjust::None, "one undo step");
     }
 
     #[test]

@@ -1174,25 +1174,28 @@ impl Exporter<'_> {
             s.set_fill(None);
             return;
         }
-        // Viewers expand dashes too: a degenerate pattern draws solid, as on screen.
+        let arrows = designcraft_doc::arrow::apply(bp, st, closed);
+        let trimmed = arrows.as_ref().and_then(|a| to_path(&a.0));
+        let path = trimmed.as_ref().unwrap_or(path);
+        // Dashes fitted to the anchor points (Corners), each stroked whole; else the plain pattern
+        // from the path's start. Viewers expand a plain pattern too: a degenerate one draws solid,
+        // as on screen.
+        let fitted = st.fitted_dashes(&kind, arrows.as_ref().map_or(bp, |a| &a.0)).and_then(|f| to_path(&f));
         let length = designcraft_doc::path_length_bound(bp);
-        let dash = match &kind {
-            StrokeType::Dashed { pattern } if StrokeType::expandable_dashes(pattern, length) => {
+        let dash = match st.dash_pattern(&kind) {
+            Some(pattern) if fitted.is_none() && StrokeType::expandable_dashes(&pattern, length) => {
                 let mut pat: Vec<f32> = pattern.iter().map(|v| v.max(0.0) as f32).collect();
                 if pat.len() % 2 == 1 {
                     pat.extend(pat.clone());
                 }
                 Some(StrokeDash { array: pat, offset: 0.0 })
             }
-            StrokeType::Dotted if StrokeType::expandable_dashes(&[0.0, st.weight * 2.0], length) => {
-                cap = krilla::paint::LineCap::Round;
-                Some(StrokeDash { array: vec![0.0, (st.weight * 2.0) as f32], offset: 0.0 })
-            }
             _ => None,
         };
-        let arrows = designcraft_doc::arrow::apply(bp, st, closed);
-        let trimmed = arrows.as_ref().and_then(|a| to_path(&a.0));
-        let path = trimmed.as_ref().unwrap_or(path);
+        let dashed = dash.is_some() || fitted.is_some();
+        if dashed && matches!(kind, StrokeType::Dotted) {
+            cap = krilla::paint::LineCap::Round;
+        }
         let aligned = closed && st.align != StrokeAlign::Center;
         let width = if aligned { st.weight * 2.0 } else { st.weight };
         let mut pushes = 0;
@@ -1214,7 +1217,7 @@ impl Exporter<'_> {
             _ => {}
         }
         s.set_fill(None);
-        if dash.is_some()
+        if dashed
             && pushes == 0
             && let Some(g) = self.swatch_color(&st.gap_swatch, st.gap_tint)
         {
@@ -1235,7 +1238,7 @@ impl Exporter<'_> {
             opacity: NormalizedF32::ONE,
             dash,
         }));
-        s.draw_path(path);
+        s.draw_path(fitted.as_ref().unwrap_or(path));
         s.set_stroke(None);
         for _ in 0..pushes {
             s.pop();

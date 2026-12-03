@@ -116,6 +116,37 @@ pub const MAX_DASH_ENTRIES: usize = 64;
 /// The most pattern repeats a renderer expands along one path; finer patterns draw solid.
 pub const MAX_DASH_PERIODS: f64 = 20_000.0;
 
+/// The spacing of a dotted stroke's round dots, in stroke weights: InDesign's dotted stroke (the
+/// designers' PDFs: dots three weights apart, centre to centre).
+pub const DOT_PITCH: f64 = 3.0;
+/// The most pattern periods a renderer lays one by one to fit a path's corners
+/// ([`CornerAdjust`]); a longer run takes the plain pattern.
+pub const MAX_FITTED_PERIODS: f64 = 5_000.0;
+/// The length a zero-length dash is drawn with when its caps are round or projecting, in points:
+/// long enough for every renderer to draw its caps (a dot), too short to see.
+const DOT_LENGTH: f64 = 0.01;
+
+/// How a dashed or dotted stroke meets the path's anchor points (Stroke panel → Corners;
+/// IDML `StrokeCornerAdjustment`). Adjusting, every segment between two anchor points holds a
+/// whole number of pattern periods with a dash (or dot) centred on each anchor, as InDesign
+/// draws it; the variant names which lengths stretch or shrink to fit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CornerAdjust {
+    /// The pattern runs unchanged from the path's start.
+    #[default]
+    None,
+    Dashes,
+    Gaps,
+    DashesAndGaps,
+}
+
+impl CornerAdjust {
+    pub fn is_none(&self) -> bool {
+        *self == CornerAdjust::None
+    }
+}
+
 /// An upper bound of the length of `bp`: the length of its control polygon.
 pub fn path_length_bound(bp: &designcraft_geom::BezPath) -> f64 {
     use designcraft_geom::PathSeg;
@@ -304,6 +335,9 @@ pub struct Stroke {
     /// Overprint Gap (Attributes panel).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub gap_overprint: bool,
+    /// How dashes and dots meet the anchor points (Stroke panel → Corners).
+    #[serde(default, skip_serializing_if = "CornerAdjust::is_none")]
+    pub corner_adjust: CornerAdjust,
     /// A gradient swatch's angle on the stroke, as [`Fill::gradient_angle`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gradient_angle: Option<f64>,
@@ -330,6 +364,7 @@ impl Default for Stroke {
             gap_tint: 1.0,
             overprint: false,
             gap_overprint: false,
+            corner_adjust: CornerAdjust::None,
             gradient_angle: None,
             gradient_vector: None,
         }
@@ -352,6 +387,41 @@ impl Stroke {
     /// How far the painted stroke can reach beyond the path (arrowheads reach further).
     pub fn extent(&self) -> f64 {
         if self.start == Arrowhead::None && self.end == Arrowhead::None { self.weight } else { self.weight.max(0.5) * 5.5 }
+    }
+
+    /// The dash pattern the stroke draws, in points, when `kind` (its type with a named style
+    /// resolved, [`crate::Document::stroke_kind`]) is dashed or dotted: a dotted stroke's round
+    /// dots lie [`DOT_PITCH`] weights apart.
+    pub fn dash_pattern(&self, kind: &StrokeType) -> Option<Vec<f64>> {
+        match kind {
+            StrokeType::Dashed { pattern } => Some(pattern.clone()),
+            StrokeType::Dotted => Some(vec![0.0, self.weight * DOT_PITCH]),
+            _ => None,
+        }
+    }
+
+    /// The dashes (or dots) of a dashed or dotted stroke laid to fit the anchor points of `bp`
+    /// ([`CornerAdjust`]), each its own subpath for a renderer to stroke with no dash array (a
+    /// dotted stroke with round caps). `None` when the corners aren't adjusted, `kind` is not
+    /// dashed or dotted, or the pattern can't be fitted within [`MAX_FITTED_PERIODS`]: the
+    /// renderer then draws the plain pattern. A dotted stroke's dots stay dots: only its gaps
+    /// stretch, whatever the setting names.
+    pub fn fitted_dashes(&self, kind: &StrokeType, bp: &designcraft_geom::BezPath) -> Option<designcraft_geom::BezPath> {
+        use designcraft_geom::dash::Fit;
+        let fit = match (kind, self.corner_adjust) {
+            (_, CornerAdjust::None) => return None,
+            (StrokeType::Dotted, _) | (_, CornerAdjust::Gaps) => Fit::Gaps,
+            (_, CornerAdjust::Dashes) => Fit::Dashes,
+            (_, CornerAdjust::DashesAndGaps) => Fit::DashesAndGaps,
+        };
+        let pattern = self.dash_pattern(kind)?;
+        if pattern.len() > MAX_DASH_ENTRIES {
+            return None;
+        }
+        // A zero-length dash draws only its caps: a dot when they are round (a dotted stroke's
+        // always are), nothing when they are butt.
+        let dot = if matches!(kind, StrokeType::Dotted) || self.cap != Cap::Butt { DOT_LENGTH } else { 0.0 };
+        designcraft_geom::dash::fitted_dashes(bp, &pattern, fit, dot, MAX_FITTED_PERIODS, 1e-3)
     }
 
     pub fn none() -> Self {

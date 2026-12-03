@@ -739,16 +739,6 @@ impl Renderer {
             })
             .with_miter_limit(st.miter_limit);
         let kind = f.doc.stroke_kind(&st.kind);
-        let length = designcraft_doc::path_length_bound(bp);
-        match &kind {
-            StrokeType::Dashed { pattern } if StrokeType::expandable_dashes(pattern, length) => {
-                stroke = stroke.with_dashes(0.0, pattern.iter().copied())
-            }
-            StrokeType::Dotted if StrokeType::expandable_dashes(&[0.0, st.weight * 2.0], length) => {
-                stroke = stroke.with_dashes(0.0, [0.0, st.weight * 2.0]).with_caps(kurbo::Cap::Round)
-            }
-            _ => {}
-        }
         ctx.set_transform(f.view * xf);
         if !set_fill_paint(ctx, f.doc, &paint, bounds) {
             return;
@@ -757,6 +747,20 @@ impl Renderer {
         // Arrowheads: the path is shortened under them; they're drawn after it.
         let arrows = designcraft_doc::arrow::apply(bp, st, closed);
         let bp = arrows.as_ref().map_or(bp, |a| &a.0);
+        // Dashes fitted to the anchor points (Corners), each stroked whole; else the plain pattern
+        // from the path's start (a degenerate one draws solid).
+        let fitted = st.fitted_dashes(&kind, bp);
+        let length = designcraft_doc::path_length_bound(bp);
+        match st.dash_pattern(&kind) {
+            Some(pattern) if fitted.is_none() && StrokeType::expandable_dashes(&pattern, length) => {
+                stroke = stroke.with_dashes(0.0, pattern.iter().copied())
+            }
+            _ => {}
+        }
+        if matches!(kind, StrokeType::Dotted) && (fitted.is_some() || !stroke.dash_pattern.is_empty()) {
+            stroke = stroke.with_caps(kurbo::Cap::Round);
+        }
+        let line = fitted.as_ref().unwrap_or(bp);
         // Gap colour under dashes and dots: the whole path, undashed.
         let gap = if matches!(kind, StrokeType::Solid) { None } else { f.doc.resolve_color(&st.gap_swatch, st.gap_tint) };
         if let Some(g) = gap
@@ -800,7 +804,7 @@ impl Renderer {
                 // Clip a double-width stroke to the path.
                 ctx.push_clip_layer(bp);
                 ctx.set_stroke(kurbo::Stroke { width: st.weight * 2.0, ..stroke });
-                ctx.stroke_path(bp);
+                ctx.stroke_path(line);
                 ctx.pop_layer();
             }
             StrokeAlign::Outside if closed => {
@@ -810,7 +814,7 @@ impl Renderer {
                 // backdrop intact; the same nonzero fill rule also preserves compound holes.
                 ctx.push_layer(None, None, None, None, None);
                 ctx.set_stroke(kurbo::Stroke { width: st.weight * 2.0, ..stroke });
-                ctx.stroke_path(bp);
+                ctx.stroke_path(line);
                 ctx.push_layer(None, Some(BlendMode::new(Mix::Normal, Compose::DestOut)), None, None, None);
                 ctx.fill_path(bp);
                 ctx.pop_layer();
@@ -818,7 +822,7 @@ impl Renderer {
             }
             _ => {
                 ctx.set_stroke(stroke);
-                ctx.stroke_path(bp);
+                ctx.stroke_path(line);
             }
         }
         for h in arrows.iter().flat_map(|a| &a.1) {

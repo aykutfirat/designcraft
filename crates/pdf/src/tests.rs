@@ -819,3 +819,66 @@ fn a_swatch_colours_a_greyscale_image() {
     let (s, _) = export(&rgb, Some("PANTONE Test"));
     assert!(!s.contains("PANTONE#20Test"), "a colour image keeps its colours");
 }
+
+/// Each stroked path in paint order: its subpath count, dash array and cap.
+fn strokes(bytes: &[u8]) -> Vec<(usize, Vec<f32>, kurbo::Cap)> {
+    use hayro_interpret::font::Glyph;
+    use hayro_interpret::{
+        BlendMode, ClipPath, Context, Device, GlyphDrawMode, Image, InterpreterCache, InterpreterSettings, Paint, PathDrawMode, SoftMask,
+        interpret_page,
+    };
+    #[derive(Default)]
+    struct Rec(Vec<(usize, Vec<f32>, kurbo::Cap)>);
+    impl Device<'_> for Rec {
+        fn set_soft_mask(&mut self, _: Option<SoftMask<'_>>) {}
+        fn set_blend_mode(&mut self, _: BlendMode) {}
+        fn draw_path(&mut self, p: &kurbo::BezPath, _: kurbo::Affine, _: &Paint<'_>, m: &PathDrawMode) {
+            if let PathDrawMode::Stroke(s) = m {
+                let subpaths = p.elements().iter().filter(|e| matches!(e, kurbo::PathEl::MoveTo(_))).count();
+                self.0.push((subpaths, s.dash_array.to_vec(), s.line_cap));
+            }
+        }
+        fn push_clip_path(&mut self, _: &ClipPath) {}
+        fn push_transparency_group(&mut self, _: f32, _: Option<SoftMask<'_>>, _: BlendMode) {}
+        fn draw_glyph(&mut self, _: &Glyph<'_>, _: kurbo::Affine, _: kurbo::Affine, _: &Paint<'_>, _: &GlyphDrawMode) {}
+        fn draw_image(&mut self, _: Image<'_, '_>, _: kurbo::Affine) {}
+        fn pop_clip_path(&mut self) {}
+        fn pop_transparency_group(&mut self) {}
+    }
+    let pdf = hayro_syntax::Pdf::new(bytes.to_vec()).expect("parse");
+    let cache = InterpreterCache::new();
+    let page = &pdf.pages()[0];
+    let mut ctx = Context::new(kurbo::Affine::IDENTITY, kurbo::Rect::new(0.0, 0.0, 1.0, 1.0), &cache, pdf.xref(), InterpreterSettings::default());
+    let mut rec = Rec::default();
+    interpret_page(page, &mut ctx, &mut rec);
+    rec.0
+}
+
+/// A dashed stroke fitted to its corners prints its dashes laid out, each its own subpath with no
+/// dash array (a dash centred on every corner, as InDesign prints it); unfitted, the plain array
+/// from the path's start. A dotted stroke's round dots lie three weights apart.
+#[test]
+fn fitted_dashes_print_as_their_own_subpaths() {
+    use designcraft_doc::{CornerAdjust, Stroke, StrokeType};
+    let printed = |kind: StrokeType, corner_adjust: CornerAdjust| {
+        let mut d = Document::new(&NewDocument::default());
+        let id = ItemId(d.alloc());
+        let square = designcraft_geom::shapes::rectangle(Rect::new(24.0, 24.0, 72.0, 72.0));
+        let mut b = Item::new(id, d.default_layer(), designcraft_doc::Shape::Rectangle, square);
+        b.stroke = Stroke { swatch: "[Black]".into(), weight: 2.0, kind, corner_adjust, ..Stroke::default() };
+        d.insert_item(SpreadRef::Doc(0), b, None).unwrap();
+        strokes(&export_pdf(&d, &Cache::new(), &PdfOptions::default()).expect("export"))
+    };
+    let dashed = StrokeType::Dashed { pattern: vec![6.0] };
+    // 48 pt sides of four 12 pt periods: three dashes inside each side and one across each corner.
+    assert_eq!(printed(dashed.clone(), CornerAdjust::DashesAndGaps), vec![(16, vec![], kurbo::Cap::Butt)]);
+    assert_eq!(printed(dashed, CornerAdjust::None), vec![(1, vec![6.0, 6.0], kurbo::Cap::Butt)]);
+    // Dots 6 pt apart: eight periods a side, a dot on every corner.
+    assert_eq!(printed(StrokeType::Dotted, CornerAdjust::Gaps), vec![(32, vec![], kurbo::Cap::Round)]);
+    let plain = printed(StrokeType::Dotted, CornerAdjust::None);
+    assert_eq!(
+        plain.iter().map(|(n, a, cap)| (*n, a.len(), a.last().copied(), *cap)).collect::<Vec<_>>(),
+        vec![(1, 2, Some(6.0), kurbo::Cap::Round)]
+    );
+    assert!(plain[0].1[0] <= 0.01, "a dot's dash is (next to) nothing: {plain:?}");
+}

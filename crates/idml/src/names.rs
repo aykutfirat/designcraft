@@ -2,8 +2,8 @@
 
 use designcraft_color::BlendMode;
 use designcraft_doc::{
-    Align, Arrowhead, AutoSize, Cap, Capitalization, ClippingKind, ContourType, FirstBaseline, Join, Leading, NumberStyle, Position, StartParagraph,
-    StrokeAlign, StrokeType, TabAlign, VerticalJustification, WrapMode, WrapSide,
+    Align, Arrowhead, AutoSize, Cap, Capitalization, ClippingKind, ContourType, CornerAdjust, FirstBaseline, Join, Leading, NumberStyle, Position,
+    StartParagraph, StrokeAlign, StrokeType, TabAlign, VerticalJustification, WrapMode, WrapSide,
 };
 use designcraft_geom::Unit;
 use designcraft_geom::corners::CornerShape;
@@ -348,6 +348,43 @@ pub fn stroke_type_in(s: &str) -> StrokeType {
         "wavy" => StrokeType::Wavy,
         "straighthash" | "leftslanthash" | "rightslanthash" => StrokeType::Hashed,
         _ => StrokeType::Solid,
+    }
+}
+
+/// The pattern of InDesign's canned dashed types in stroke weights (dash, gap): "Canned Dashed
+/// 3x2" and "Canned Dashed 4x4", and their older names.
+pub fn canned_dash_in(s: &str) -> Option<[f64; 2]> {
+    let n = s.rsplit('/').next().unwrap_or(s).replace([' ', '-'], "").to_ascii_lowercase();
+    match n.as_str() {
+        "dashed(3and2)" | "canneddashed3x2" => Some([3.0, 2.0]),
+        "dashed(4and4)" | "canneddashed4x4" => Some([4.0, 4.0]),
+        _ => None,
+    }
+}
+
+/// `StrokeDashAndGap`: dash and gap lengths in points, space-separated (one length is a dash and
+/// an equal gap). `None` for anything but 1 to [`designcraft_doc::MAX_DASH_ENTRIES`] finite,
+/// non-negative numbers.
+pub fn dash_and_gap_in(s: &str) -> Option<Vec<f64>> {
+    let v: Vec<f64> = s.split_whitespace().map(str::parse).collect::<Result<_, _>>().ok()?;
+    let ok = !v.is_empty() && v.len() <= designcraft_doc::MAX_DASH_ENTRIES && v.iter().all(|x| x.is_finite() && *x >= 0.0);
+    ok.then_some(v)
+}
+
+pub fn corner_adjust_in(s: &str) -> CornerAdjust {
+    match s {
+        "Dashes" => CornerAdjust::Dashes,
+        "Gaps" => CornerAdjust::Gaps,
+        "DashesAndGaps" => CornerAdjust::DashesAndGaps,
+        _ => CornerAdjust::None,
+    }
+}
+pub fn corner_adjust_out(c: CornerAdjust) -> &'static str {
+    match c {
+        CornerAdjust::None => "None",
+        CornerAdjust::Dashes => "Dashes",
+        CornerAdjust::Gaps => "Gaps",
+        CornerAdjust::DashesAndGaps => "DashesAndGaps",
     }
 }
 

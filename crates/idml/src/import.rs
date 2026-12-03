@@ -2876,6 +2876,21 @@ impl<'r> Importer<'r> {
         }
         s.overprint = g(self, "OverprintStroke").as_deref() == Some("true");
         s.gap_overprint = g(self, "OverprintGap").as_deref() == Some("true");
+        if let designcraft_doc::StrokeType::Dashed { pattern } = &mut s.kind {
+            // The Stroke panel's dashes and gaps; else a canned type's pattern, in weights; else
+            // InDesign's 12 pt dash with an equal gap (observed: an unset Dashed stroke prints
+            // 12 pt dashes and gaps, fitted to its corners).
+            let canned = g(self, "StrokeType").as_deref().and_then(names::canned_dash_in);
+            *pattern = match (g(self, "StrokeDashAndGap").as_deref().and_then(names::dash_and_gap_in), canned) {
+                (Some(own), _) => own,
+                (None, Some([dash, gap])) => vec![dash * s.weight, gap * s.weight],
+                (None, None) => vec![12.0],
+            };
+        }
+        if matches!(s.kind, designcraft_doc::StrokeType::Dashed { .. } | designcraft_doc::StrokeType::Dotted) {
+            // Unset, InDesign fits dashes and gaps to the corners (the designers' PDFs).
+            s.corner_adjust = g(self, "StrokeCornerAdjustment").map_or(designcraft_doc::CornerAdjust::DashesAndGaps, |v| names::corner_adjust_in(&v));
+        }
         s
     }
 
