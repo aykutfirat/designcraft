@@ -13,7 +13,10 @@ use crate::{Result, Session};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(query "font.list", "Fonts in Document", [], None, "{} → [{family, style, characters, missing, styleMissing, source: bundled|installed|document|added (null when missing), matchStatus: exact|styleSubstitute|missing, resolvedFamily, resolvedStyle, replacementFamily, replacementStyle}] (missing first)", has_doc, |s, _| {
+        cmd!(query "font.list", "Fonts in Document", [], None, "{pages?: false} → [{family, style, characters, missing, styleMissing, source: bundled|installed|document|added (null when missing), matchStatus: exact|styleSubstitute|missing, resolvedFamily, resolvedStyle, replacementFamily, replacementStyle, pages (with pages: true): the document pages its text is placed on, 0-based as preflight's (text on a parent page: every page that shows it; in a cell or a footnote: its frame's page; overset: none)}] (missing first)", has_doc, |s, p| {
+            if p.get("pages").and_then(Value::as_bool).unwrap_or(false) {
+                return Ok(Value::Array(list_with_pages(s)?));
+            }
             Ok(Value::Array(list(&s.doc()?.doc)))
         }),
         cmd!(
@@ -59,34 +62,151 @@ fn list(d: &Document) -> Vec<Value> {
     used_fonts(d).into_iter().map(|font| json!(font)).collect()
 }
 
+/// [`list`], each font with the document pages its text is placed on (`font.list {pages: true}`).
+fn list_with_pages(s: &Session) -> Result<Vec<Value>> {
+    let d = &s.doc()?.doc;
+    let mut pages = font_pages(s, d);
+    Ok(used_fonts(d)
+        .into_iter()
+        .map(|font| {
+            let on = pages.remove(&(font.family.clone(), font.style.clone())).unwrap_or_default();
+            let mut v = json!(font);
+            if let Value::Object(m) = &mut v {
+                m.insert("pages".into(), json!(on));
+            }
+            v
+        })
+        .collect())
+}
+
+/// One stretch of a story's text and the font it asks for: (story bytes, family, style).
+type Asked = (std::ops::Range<usize>, String, String);
+
+/// The font each stretch of a story's text asks for, in text order. A composite font gives each
+/// character the font its entry names (a character it has no entry for asks for none), and an
+/// empty paragraph asks for its font with an empty range at its start.
+fn asked_fonts(d: &Document, st: &Story) -> Vec<Asked> {
+    let mut out = Vec::new();
+    for (pi, r) in st.para_ranges().iter().enumerate() {
+        let Some(para) = st.paras.get(pi) else { continue };
+        let (_, base) = d.styles.resolve_para(para);
+        for (rr, fmt) in st.runs() {
+            let start = rr.start.max(r.start);
+            let end = rr.end.min(r.end).max(start);
+            if start == end && !(r.is_empty() && rr.contains(&r.start)) {
+                continue;
+            }
+            let p = d.styles.resolve_char(&base, fmt);
+            if let Some(f) = d.styles.composite_font(&p.font_family) {
+                for (i, c) in st.text.get(start..end).unwrap_or("").char_indices() {
+                    if let Some(e) = f.entry(c) {
+                        out.push((start + i..start + i + c.len_utf8(), e.family.clone(), e.style.clone()));
+                    }
+                }
+            } else {
+                out.push((start..end, p.font_family, p.font_style));
+            }
+        }
+    }
+    out
+}
+
+/// The document pages (0-based) each font's text is placed on, by family and style as
+/// [`asked_fonts`] names them: text in a frame on its frame's pages, in a table cell or a footnote
+/// on the pages of the frame that holds it; overset text on none.
+fn font_pages(s: &Session, d: &Document) -> BTreeMap<(String, String), Vec<usize>> {
+    let mut on: BTreeMap<(String, String), std::collections::BTreeSet<usize>> = BTreeMap::new();
+    let mut frame_pages: std::collections::HashMap<designcraft_doc::ItemId, Vec<usize>> = std::collections::HashMap::new();
+    for st in d.stories.values() {
+        let cs = s.cache.get(d, st.id, None);
+        let asked = asked_fonts(d, st);
+        for f in &cs.frames {
+            let pages = frame_pages.entry(f.frame).or_insert_with(|| pages_showing(s, d, f.frame));
+            if !pages.is_empty() {
+                place(d, st, &asked, f, pages, 0, &mut on);
+            }
+        }
+    }
+    on.into_iter().map(|(font, pages)| (font, pages.into_iter().collect())).collect()
+}
+
+/// How deep cells and footnotes nest in one another before [`place`] stops following them.
+const NESTED_TEXT_DEPTH: usize = 16;
+
+/// Puts `pages` on the fonts of a story's text composed in one frame (`asked`: the story's
+/// [`asked_fonts`]), and of the text of the table cells and footnotes placed in it.
+fn place(
+    d: &Document,
+    st: &Story,
+    asked: &[Asked],
+    f: &designcraft_compose::FrameText,
+    pages: &[usize],
+    depth: usize,
+    on: &mut BTreeMap<(String, String), std::collections::BTreeSet<usize>>,
+) {
+    if depth > NESTED_TEXT_DEPTH {
+        return;
+    }
+    let shown = &f.range;
+    for (r, family, style) in asked {
+        let placed = if r.is_empty() { shown.contains(&r.start) } else { r.start < shown.end && shown.start < r.end };
+        if placed {
+            on.entry((family.clone(), style.clone())).or_default().extend(pages.iter().copied());
+        }
+    }
+    for t in &f.tables {
+        let Some(table) = st.tables.get(&t.table) else { continue };
+        for c in &t.cells {
+            let Some(cell) = table.cell(c.row, c.col) else { continue };
+            let asked = asked_fonts(d, &cell.text);
+            for cf in &c.text.frames {
+                place(d, &cell.text, &asked, cf, pages, depth + 1, on);
+            }
+        }
+    }
+    for n in &f.notes {
+        let Some(note) = st.notes.get(n.index).filter(|note| note.id == n.id) else { continue };
+        let asked = asked_fonts(d, &note.text);
+        for nf in &n.text.frames {
+            place(d, &note.text, &asked, nf, pages, depth + 1, on);
+        }
+    }
+}
+
+/// The document pages (0-based) a composed frame shows on: for a frame on a document spread (or
+/// anchored in one's text) the page under it, as preflight reports it; for one on a parent spread
+/// every page that shows the parent page it sits on and has not overridden it.
+fn pages_showing(s: &Session, d: &Document, frame: designcraft_doc::ItemId) -> Vec<usize> {
+    let Some((outer, page)) = super::preflight::overset_location(s, frame) else { return Vec::new() };
+    if let Some(page) = page {
+        return vec![page];
+    }
+    let Some(loc) = d.find(outer) else { return Vec::new() };
+    let designcraft_doc::SpreadRef::Parent(pi) = loc.spread else { return Vec::new() };
+    let Some(parent) = d.parents.get(pi) else { return Vec::new() };
+    // A parent item belongs to the parent page its top-level item sits on, as export draws it.
+    let Some(top) = loc.path.first().and_then(|&i| parent.items.get(i)) else { return Vec::new() };
+    let ppage = if parent.pages.len() > 1 { parent.page_at_x(top.bounds().center().x) } else { Some(0) };
+    let Some(ppage) = ppage else { return Vec::new() };
+    d.pages()
+        .filter(|&(abs, si, pg)| {
+            pg.show_parent_items
+                && !pg.overridden.contains(&top.id)
+                && d.shown_parent_pages(designcraft_doc::SpreadRef::Doc(si), abs.saturating_sub(d.first_page_of_spread(si))).contains(&(pi, ppage))
+        })
+        .map(|(abs, ..)| abs)
+        .collect()
+}
+
 pub(super) fn used_fonts(d: &Document) -> Vec<UsedFont> {
     let db = designcraft_fonts::FontDb::global().scoped(d.font_scope);
     let mut used: BTreeMap<(String, String), (usize, std::collections::BTreeSet<char>)> = BTreeMap::new();
     for_each_story(d, &mut |st| {
-        let ranges = st.para_ranges();
-        for (pi, r) in ranges.iter().enumerate() {
-            let (_, base) = d.styles.resolve_para(&st.paras[pi]);
-            for (rr, fmt) in st.runs() {
-                let n = st.text[rr.start.max(r.start)..rr.end.min(r.end).max(rr.start.max(r.start))].chars().count();
-                if n == 0 && !(r.is_empty() && rr.contains(&r.start)) {
-                    continue;
-                }
-                let p = d.styles.resolve_char(&base, fmt);
-                if let Some(f) = d.styles.composite_font(&p.font_family) {
-                    let text = st.text.get(rr.start.max(r.start)..rr.end.min(r.end).max(rr.start.max(r.start))).unwrap_or("");
-                    for c in text.chars() {
-                        if let Some(e) = f.entry(c) {
-                            let entry = used.entry((e.family.clone(), e.style.clone())).or_default();
-                            entry.0 += 1;
-                            entry.1.insert(c);
-                        }
-                    }
-                } else {
-                    let entry = used.entry((p.font_family, p.font_style)).or_default();
-                    entry.0 += n;
-                    entry.1.extend(st.text.get(rr.start.max(r.start)..rr.end.min(r.end).max(rr.start.max(r.start))).unwrap_or("").chars());
-                }
-            }
+        for (r, family, style) in asked_fonts(d, st) {
+            let text = st.text.get(r).unwrap_or("");
+            let entry = used.entry((family, style)).or_default();
+            entry.0 += text.chars().count();
+            entry.1.extend(text.chars());
         }
     });
     let mut out: Vec<UsedFont> = used
@@ -592,5 +712,61 @@ mod resolution_tests {
         assert_eq!(after[0]["matchStatus"], "exact");
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(before, s.execute("font.list", &json!({})).unwrap());
+    }
+}
+
+#[cfg(test)]
+mod page_tests {
+    use super::*;
+
+    fn set_family(s: &mut Session, story: &Value, anchor: usize, focus: usize, family: &str) {
+        s.execute("text.select", &json!({"story": story, "anchor": anchor, "focus": focus})).unwrap();
+        s.execute("type.char", &json!({"fontFamily": family, "fontStyle": "Bold"})).unwrap();
+    }
+
+    /// A report of the fonts a build had to replace needs the pages each one's text is on: a
+    /// frame's page, every page that shows a parent page's frame, the page of the frame holding a
+    /// table cell, and none for overset text.
+    #[test]
+    fn font_list_names_the_pages_each_font_is_placed_on() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"pages": 3, "facingPages": false})).unwrap();
+        let on = |s: &mut Session, spread: Value, rect: [f64; 4], text: &str| {
+            s.execute("frame.create", &json!({"spread": spread, "rect": rect, "content": "text", "text": text, "caret": false})).unwrap()["story"]
+                .clone()
+        };
+        let folio = on(&mut s, json!({"kind": "parent", "index": 0}), [72.0, 700.0, 300.0, 740.0], "Folio");
+        set_family(&mut s, &folio, 0, 5, "DC Absent Folio");
+        let first = on(&mut s, json!(0), [72.0, 72.0, 400.0, 300.0], "Alpha first page");
+        set_family(&mut s, &first, 0, 5, "DC Absent Display");
+        let second = on(&mut s, json!(1), [72.0, 72.0, 400.0, 400.0], "Alpha second page");
+        set_family(&mut s, &second, 0, 5, "DC Absent Display");
+        s.execute("text.select", &json!({"story": second, "anchor": 17, "focus": 17})).unwrap();
+        s.execute("table.insert", &json!({"rows": 1, "cols": 2})).unwrap();
+        s.execute("text.insert", &json!({"text": "Cell"})).unwrap();
+        s.execute("text.move", &json!({"dir": "storyStart"})).unwrap();
+        s.execute("text.move", &json!({"dir": "storyEnd", "extend": true})).unwrap();
+        s.execute("type.char", &json!({"fontFamily": "DC Absent Cell", "fontStyle": "Bold"})).unwrap();
+        let text = "overflowing words ".repeat(100);
+        let third = on(&mut s, json!(2), [72.0, 72.0, 140.0, 100.0], &text);
+        set_family(&mut s, &third, text.len() - 6, text.len() - 1, "DC Absent Overset");
+        // The last page shows no parent, so not the folio.
+        s.execute("layout.pages.applyParent", &json!({"pages": [2], "parent": null})).unwrap();
+
+        let fonts = s.execute("font.list", &json!({"pages": true})).unwrap();
+        let pages = |family: &str| {
+            let font = fonts.as_array().unwrap().iter().find(|f| f["family"] == family).unwrap_or_else(|| panic!("{family}: {fonts}"));
+            font["pages"].clone()
+        };
+        assert_eq!(pages("DC Absent Folio"), json!([0, 1]), "{fonts}");
+        assert_eq!(pages("DC Absent Display"), json!([0, 1]), "{fonts}");
+        assert_eq!(pages("DC Absent Cell"), json!([1]), "{fonts}");
+        assert_eq!(pages("DC Absent Overset"), json!([]), "overset text is on no page: {fonts}");
+        let overset = fonts.as_array().unwrap().iter().find(|f| f["family"] == "DC Absent Overset").unwrap();
+        assert_eq!(overset["characters"], 5, "{fonts}");
+        let body = fonts.as_array().unwrap().iter().find(|f| f["missing"] == false).unwrap();
+        assert_eq!(body["pages"], json!([0, 1, 2]), "{fonts}");
+        // Without asking, the list is as it was.
+        assert!(s.execute("font.list", &json!({})).unwrap().as_array().unwrap().iter().all(|f| f.get("pages").is_none()));
     }
 }

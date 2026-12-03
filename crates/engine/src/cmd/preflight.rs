@@ -91,7 +91,7 @@ fn missing_glyphs(
 }
 
 /// Locate an embedded frame at the outer page frame that actually renders it.
-fn overset_location(s: &Session, target: designcraft_doc::ItemId) -> Option<(designcraft_doc::ItemId, Option<usize>)> {
+pub(super) fn overset_location(s: &Session, target: designcraft_doc::ItemId) -> Option<(designcraft_doc::ItemId, Option<usize>)> {
     let d = &s.active()?.doc;
     if let Some(loc) = d.find(target) {
         return Some((target, d.item(target).and_then(|it| page_of(d, loc.spread, it, d.parent_xf(&loc)))));
