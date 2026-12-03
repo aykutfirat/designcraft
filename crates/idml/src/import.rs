@@ -2255,12 +2255,12 @@ impl<'r> Importer<'r> {
         t.options.repeat_header = e.get("HeaderBehavior") != Some("RepeatOnce");
         t.options.repeat_footer = e.get("FooterBehavior") != Some("RepeatOnce");
         // A local count may enable a pattern disabled by its parent style. Merge before
-        // materialization so the parent's colors/tints are still available in that case.
-        let mut row_fills = style.row_fills.clone();
-        row_fills.merge(&self.alt_fill_attrs(e, "Row"));
+        // materialization so the parent's colors/tints are still available in that case; local
+        // fills of the other direction alone turn the style's pattern, as a based-on style does.
+        let (mut row_fills, mut column_fills) = (style.row_fills.clone(), style.column_fills.clone());
+        let (own_rows, own_cols) = (self.alt_fill_attrs(e, "Row"), self.alt_fill_attrs(e, "Column"));
+        designcraft_doc::merge_alt_fills(&mut row_fills, &mut column_fills, &own_rows, &own_cols);
         row_fills.apply_to(&mut t.options.alt_rows);
-        let mut column_fills = style.column_fills.clone();
-        column_fills.merge(&self.alt_fill_attrs(e, "Column"));
         column_fills.apply_to(&mut t.options.alt_cols);
         let mut row_strokes = style.row_strokes.clone();
         row_strokes.merge(&self.alt_stroke_attrs(e, "Row"));

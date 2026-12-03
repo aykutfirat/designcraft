@@ -2532,6 +2532,70 @@ fn table_local_fill_counts_enable_inherited_disabled_pattern_colors() {
     assert_eq!(fills.first_tint, 0.2);
 }
 
+/// InDesign keeps one alternating fill pattern per table, by rows or by columns, and IDML names
+/// no direction. A style based on a row-banded one that sets only column colours, no counts (as
+/// the house styles' shaded-column tables do), prints shaded columns with its parent's counts and
+/// no row bands; a table's own column colours turn its style's rows the same way. Exported and
+/// read back, the same.
+#[test]
+fn column_colours_alone_turn_an_inherited_row_pattern_to_columns() {
+    let styles = CASCADE_STYLES
+        .replace(
+            r#"EndRowFillCount="0" EndRowFillColor="Swatch/None""#,
+            r#"EndRowFillCount="0" EndRowFillColor="Swatch/None" StartColumnFillCount="0" StartColumnFillColor="Color/Brand" StartColumnFillTint="20" EndColumnFillCount="0" EndColumnFillColor="Swatch/None""#,
+        )
+        .replace(
+            "</RootTableStyleGroup>",
+            r#"<TableStyle Self="TableStyle/Banded" Name="Banded" StartRowFillCount="1" EndRowFillCount="1" StartRowFillTint="10" EndRowFillColor="Color/Paper" EndRowFillTint="10"><Properties><BasedOn type="string">$ID/[No table style]</BasedOn></Properties></TableStyle>
+<TableStyle Self="TableStyle/Shaded Columns" Name="Shaded Columns" StartColumnFillColor="Swatch/None" StartColumnFillTint="0" EndColumnFillColor="Color/Brand" EndColumnFillTint="10"><Properties><BasedOn type="object">TableStyle/Banded</BasedOn></Properties></TableStyle></RootTableStyleGroup>"#,
+        );
+    let story = |table: &str| {
+        let columns: String = (0..4).map(|c| format!(r#"<Column Name="{c}" SingleColumnWidth="40"/>"#)).collect();
+        let cells: String = (0..3)
+            .flat_map(|r| {
+                (0..4).map(move |c| {
+                    format!(r#"<Cell Name="{c}:{r}"><ParagraphStyleRange><CharacterStyleRange><Content>x</Content></CharacterStyleRange></ParagraphStyleRange></Cell>"#)
+                })
+            })
+            .collect();
+        format!(
+            r#"<idPkg:Story xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging">
+<Story Self="s1"><ParagraphStyleRange><CharacterStyleRange><Table {table} HeaderRowCount="1" BodyRowCount="2" ColumnCount="4">
+<Row Name="0"/><Row Name="1"/><Row Name="2"/>{columns}{cells}
+</Table></CharacterStyleRange></ParagraphStyleRange></Story></idPkg:Story>"#
+        )
+    };
+    // Each row's cell fills as (swatch, tint in percent), the head row first.
+    let printed = |d: &Document| {
+        let sid = *d.stories.iter().find(|(_, s)| !s.tables.is_empty()).unwrap().0;
+        let cs = designcraft_compose::compose_story(d, sid, &Default::default());
+        let tf = cs.frames.iter().flat_map(|f| &f.tables).next().unwrap();
+        (0..3)
+            .map(|r| (0..4).map(|c| tf.cell(r, c).unwrap().fill.as_ref().map(|(s, t)| (s.clone(), (t * 100.0).round() as u32))).collect())
+            .collect::<Vec<Vec<_>>>()
+    };
+    let grey = Some(("Brand".to_string(), 10));
+    let columns = vec![vec![None; 4], vec![None, grey.clone(), None, grey.clone()], vec![None, grey.clone(), None, grey.clone()]];
+    let paper = Some((designcraft_color::swatch::PAPER.to_string(), 10));
+    let rows = vec![vec![None; 4], vec![grey; 4], vec![paper; 4]];
+    for (table, want) in [
+        (r#"AppliedTableStyle="TableStyle/Shaded Columns""#, &columns),
+        (
+            r#"AppliedTableStyle="TableStyle/Banded" StartColumnFillColor="Swatch/None" StartColumnFillTint="0" EndColumnFillColor="Color/Brand" EndColumnFillTint="10""#,
+            &columns,
+        ),
+        (r#"AppliedTableStyle="TableStyle/Banded""#, &rows),
+    ] {
+        let document = import_idml(&fixture_with_table_styles(&styles, &story(table))).unwrap();
+        let again = import_idml(&export_idml(&document)).unwrap();
+        for d in [&document, &again] {
+            let t = d.stories.values().flat_map(|s| s.tables.values()).next().unwrap();
+            assert_eq!(t.options.alt_rows.is_some(), want == &rows, "{table}");
+            assert_eq!(printed(d), *want, "{table}");
+        }
+    }
+}
+
 #[test]
 fn table_absent_and_explicit_default_edges_remain_distinct_on_idml_roundtrip() {
     let story = CASCADE_STORY

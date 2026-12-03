@@ -368,6 +368,41 @@ impl AltFillsAttrs {
         }
         *fills = (value.first > 0).then_some(value);
     }
+
+    /// Whether these settings, applied to a table without alternating fills, turn a pattern on.
+    fn turns_on(&self) -> bool {
+        !self.is_empty() && self.first.unwrap_or(1) > 0
+    }
+}
+
+/// Overlay one level's alternating fills (a table style's own, or a table's local attributes) on
+/// the row and column fills it inherits.
+///
+/// InDesign keeps one alternating fill pattern per table, by rows or by columns (Table Options →
+/// Fills → Alternating Pattern), and IDML has no attribute naming which. A style that turns its
+/// parent's row pattern into a column pattern writes its column colours but leaves out the counts
+/// it keeps from the parent. So when `own_rows` and `own_cols` set one direction's fills, none of
+/// its counts, and nothing of the other direction, while the inherited pattern runs the other way,
+/// the pattern turns: that direction takes the inherited counts and the other is switched off.
+/// Colours, tints and skips stay each direction's own.
+pub fn merge_alt_fills(rows: &mut AltFillsAttrs, cols: &mut AltFillsAttrs, own_rows: &AltFillsAttrs, own_cols: &AltFillsAttrs) {
+    let (rows_on, cols_on) = (rows.turns_on(), cols.turns_on());
+    rows.merge(own_rows);
+    cols.merge(own_cols);
+    let names_only = |own: &AltFillsAttrs, other: &AltFillsAttrs| !own.is_empty() && own.first.is_none() && own.next.is_none() && other.is_empty();
+    if names_only(own_cols, own_rows) && rows_on && !cols_on {
+        turn_alt_fills(rows, cols);
+    } else if names_only(own_rows, own_cols) && cols_on && !rows_on {
+        turn_alt_fills(cols, rows);
+    }
+}
+
+/// Move the alternating pattern's counts from `from` to `to` and switch `from` off.
+fn turn_alt_fills(from: &mut AltFillsAttrs, to: &mut AltFillsAttrs) {
+    to.first = Some(from.first.unwrap_or(1));
+    to.next = Some(from.next.unwrap_or(1));
+    from.first = Some(0);
+    from.next = Some(0);
 }
 
 /// Partial table alternating strokes; missing attributes inherit independently.
@@ -664,11 +699,10 @@ impl TableStyle {
         for (edge, value) in self.borders.iter_mut().zip(&other.borders) {
             edge.merge(value);
         }
-        if let Some(fills) = &other.alt_rows {
-            self.row_fills = AltFillsAttrs::from_fills(fills);
-        }
-        self.row_fills.merge(&other.row_fills);
-        self.column_fills.merge(&other.column_fills);
+        // A legacy complete row value sets every row attribute, counts included.
+        let mut own_rows = other.alt_rows.as_ref().map(AltFillsAttrs::from_fills).unwrap_or_default();
+        own_rows.merge(&other.row_fills);
+        merge_alt_fills(&mut self.row_fills, &mut self.column_fills, &own_rows, &other.column_fills);
         self.row_strokes.merge(&other.row_strokes);
         self.column_strokes.merge(&other.column_strokes);
         if other.space_before.is_some() {
@@ -1015,6 +1049,66 @@ mod tests {
         let resolved = styles.resolve_table_style("0");
         assert!(resolved.space_before.is_none());
         assert_eq!(resolved.space_after, Some(15.0));
+    }
+
+    /// InDesign keeps one alternating fill pattern per table and IDML names no direction: a style
+    /// that sets only column colours over a row-banded parent prints shaded columns with the
+    /// parent's counts and no row bands; row colours alone over that turn it back. Colours of the
+    /// direction already on, or counts named, turn nothing.
+    #[test]
+    fn colours_of_one_direction_alone_turn_the_inherited_pattern() {
+        use crate::color::swatch::NONE;
+        let off = AltFillsAttrs {
+            first: Some(0),
+            first_color: Some("Black".into()),
+            first_tint: Some(0.2),
+            next: Some(0),
+            next_color: Some(NONE.into()),
+            next_tint: Some(1.0),
+            skip_first: Some(0),
+            skip_last: Some(0),
+        };
+        let colours = |first: &str, next: &str| AltFillsAttrs {
+            first_color: Some(first.into()),
+            first_tint: Some(0.0),
+            next_color: Some(next.into()),
+            next_tint: Some(0.1),
+            ..Default::default()
+        };
+        let counted = AltFillsAttrs { first: Some(1), next: Some(1), ..colours("Brand", NONE) };
+        let style = |name: &str, based_on: &str, row_fills: AltFillsAttrs, column_fills: AltFillsAttrs| TableStyle {
+            name: name.into(),
+            based_on: (!based_on.is_empty()).then(|| based_on.into()),
+            row_fills,
+            column_fills,
+            ..Default::default()
+        };
+        let none = AltFillsAttrs::default;
+        let rows = AltFillsAttrs { first: Some(2), next: Some(1), first_tint: Some(0.1), next_color: Some("Paper".into()), ..Default::default() };
+        let styles = Styles {
+            table: vec![
+                style("Root", "", off.clone(), off),
+                style("Rows", "Root", rows, none()),
+                style("Columns", "Rows", none(), colours(NONE, "Black")),
+                style("Rows again", "Columns", AltFillsAttrs { next_color: Some("Brand".into()), ..Default::default() }, none()),
+                style("Recoloured rows", "Rows", AltFillsAttrs { next_color: Some("Brand".into()), ..Default::default() }, none()),
+                style("Counted columns", "Rows", AltFillsAttrs { first: Some(0), ..Default::default() }, counted),
+            ],
+            ..Styles::default()
+        };
+        let fills = |name: &str| {
+            let mut t = crate::table::Table::new(1, 3, 4, 1, 0, 100.0);
+            styles.resolve_table_style(name).apply_to(&mut t, &[]);
+            let pattern = |a: Option<crate::table::AltFills>| a.map(|a| (a.first, a.next, a.first_color, a.next_color));
+            (pattern(t.options.alt_rows), pattern(t.options.alt_cols))
+        };
+        let pattern =
+            |first: u32, next: u32, first_color: &str, next_color: &str| Some((first, next, first_color.to_string(), next_color.to_string()));
+        assert_eq!(fills("Rows"), (pattern(2, 1, "Black", "Paper"), None));
+        assert_eq!(fills("Columns"), (None, pattern(2, 1, NONE, "Black")));
+        assert_eq!(fills("Rows again"), (pattern(2, 1, "Black", "Brand"), None));
+        assert_eq!(fills("Recoloured rows"), (pattern(2, 1, "Black", "Brand"), None));
+        assert_eq!(fills("Counted columns"), (None, pattern(1, 1, "Brand", NONE)));
     }
 
     #[test]
