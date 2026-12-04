@@ -185,6 +185,9 @@ struct Item {
     zone_from: usize,
     /// An emergency break inside a word wider than the measure.
     emergency: bool,
+    /// A break after a dot inside a web or email address wider than the measure
+    /// ([`address_glyphs`]): no word is broken, and no hyphen is added.
+    address: bool,
     /// Glue: stretch past the maximum word spacing ([`Spacing::space_overflow`]).
     over: f64,
 }
@@ -206,6 +209,7 @@ impl Item {
             start_elastic: [0.0; 2],
             zone_from: NONE,
             emergency: false,
+            address: false,
             over: 0.0,
         }
     }
@@ -223,6 +227,7 @@ impl Item {
             start_elastic: [0.0; 2],
             zone_from: NONE,
             emergency: false,
+            address: false,
             over: 0.0,
         }
     }
@@ -240,6 +245,7 @@ impl Item {
             start_elastic: [0.0; 2],
             zone_from: NONE,
             emergency: false,
+            address: false,
             over: 0.0,
         }
     }
@@ -264,6 +270,46 @@ const EMERGENCY_PENALTY: f64 = 5000.0;
 /// 4000 reproduce all ten; this is their middle on a log scale. A hard hyphen costs 50, an
 /// emergency break 5000.
 const ELLIPSIS_BREAK_PENALTY: f64 = 2000.0;
+
+/// Glyphs of a web or email address: a run of glyphs between spaces that holds an '@', "://",
+/// "www." or a dot between a letter or digit and a letter ("example.com", "benefits.example.org").
+/// Such a run takes no automatic hyphens (a hyphen added to an address changes it), and where it is
+/// wider than the measure it breaks after a dot before it is broken anywhere else
+/// ([`overlong_words`]), as style manuals set addresses: never at an added hyphen, at the dots and
+/// slashes between its parts.
+pub(crate) fn address_glyphs(glyphs: &[Glyph]) -> Vec<bool> {
+    let mut out = vec![false; glyphs.len()];
+    let ends_run = |g: &Glyph| g.is_space() || g.ch.is_whitespace() || is_forced(g.ch);
+    let mut i = 0;
+    while i < glyphs.len() {
+        if glyphs.get(i).is_none_or(ends_run) {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        while glyphs.get(j).is_some_and(|g| !ends_run(g)) {
+            j += 1;
+        }
+        let run: Vec<char> = glyphs.get(i..j).unwrap_or_default().iter().map(|g| g.ch).collect();
+        let text: String = run.iter().collect::<String>().to_lowercase();
+        let inner_dot = run.windows(3).any(|w| w[0].is_alphanumeric() && w[1] == '.' && w[2].is_alphabetic());
+        if text.contains('@') || text.contains("://") || text.contains("www.") || inner_dot {
+            for m in out.get_mut(i..j).unwrap_or_default() {
+                *m = true;
+            }
+        }
+        i = j;
+    }
+    out
+}
+
+/// Is the place after glyph `i` a dot inside an address, before a letter or digit (see
+/// [`address_glyphs`])?
+fn address_dot(glyphs: &[Glyph], address: &[bool], i: usize) -> bool {
+    address.get(i) == Some(&true)
+        && glyphs.get(i).is_some_and(|g| g.ch == '.' && !g.no_break && g.break_after != Some(false))
+        && glyphs.get(i + 1).is_some_and(|g| g.ch.is_alphanumeric())
+}
 
 /// Does the glyph force a line end after it?
 /// A line may break between `a` and `b` in CJK text (any break next to an ideograph, kana or
@@ -389,8 +435,9 @@ fn push_inword(it: &mut Vec<Item>, ig: &mut Vec<usize>, p: Item, g: usize, sp: &
 }
 
 /// Build Knuth items. `item_glyph[k]` = glyph index of item k (penalties: the glyph *before* which the break happens).
-/// `emergency_after[i]` allows an emergency break after glyph `i` (see [`overlong_words`]).
-fn items(glyphs: &[Glyph], hyph_after: &[bool], emergency_after: &[bool], sp: &Spacing) -> (Vec<Item>, Vec<usize>) {
+/// `emergency_after[i]` allows a break after glyph `i` in a word wider than the measure (see
+/// [`overlong_words`]).
+fn items(glyphs: &[Glyph], hyph_after: &[bool], emergency_after: &[InWord], sp: &Spacing) -> (Vec<Item>, Vec<usize>) {
     let mut it: Vec<Item> = Vec::with_capacity(glyphs.len() * 2 + 2);
     let mut ig = Vec::with_capacity(glyphs.len() * 2 + 2);
     let n = glyphs.len();
@@ -488,9 +535,13 @@ fn items(glyphs: &[Glyph], hyph_after: &[bool], emergency_after: &[bool], sp: &S
                     p.hang = hw * hang('-').1;
                 }
                 push_inword(&mut it, &mut ig, p, i + 1, sp);
-            } else if emergency_after.get(i) == Some(&true) {
+            } else if emergency_after.get(i) == Some(&InWord::Emergency) {
                 let mut p = Item::penalty(0.0, EMERGENCY_PENALTY, false);
                 p.emergency = true;
+                push_inword(&mut it, &mut ig, p, i + 1, sp);
+            } else if emergency_after.get(i) == Some(&InWord::Address) {
+                let mut p = Item::penalty(0.0, 0.0, false);
+                p.address = true;
                 push_inword(&mut it, &mut ig, p, i + 1, sp);
             }
         }
@@ -567,40 +618,65 @@ pub fn first_word_width(glyphs: &[Glyph], hyph_after: &[bool], sp: &Spacing) -> 
     w
 }
 
-/// Glyphs after which a word wider than `measure` may take an emergency break, or `None` when every
-/// word fits. A word is a run of boxes between two break opportunities (so a word with hyphenation
-/// points only gets emergency breaks where a part between them is still too wide), measured at
-/// its narrowest (fully shrunk) width. Emergency breaks respect no-break text and kinsoku.
-fn overlong_words(items: &[Item], ig: &[usize], glyphs: &[Glyph], measure: f64) -> Option<Vec<bool>> {
-    let mut out: Option<Vec<bool>> = None;
-    let mut seg: Option<(usize, usize)> = None;
-    let mut w = 0.0;
+/// A break inside a word wider than the measure ([`overlong_words`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InWord {
+    None,
+    /// After a dot in an address ([`address_glyphs`]).
+    Address,
+    /// Anywhere: an emergency break.
+    Emergency,
+}
+
+/// Where a word wider than `measure` may break, or `None` when every word fits. A word is a run of
+/// boxes between two break opportunities (so a word with hyphenation points only gets emergency
+/// breaks where a part between them is still too wide), measured at its narrowest (fully shrunk)
+/// width. An address ([`address_glyphs`]) first breaks after its dots; only a part between them
+/// still too wide gets emergency breaks. Emergency breaks respect no-break text and kinsoku.
+fn overlong_words(items: &[Item], ig: &[usize], glyphs: &[Glyph], measure: f64) -> Option<Vec<InWord>> {
+    let mut out: Option<Vec<InWord>> = None;
+    let mut address: Option<Vec<bool>> = None;
+    // The current word's boxes: (glyph, narrowest width).
+    let mut seg: Vec<(usize, f64)> = Vec::new();
     for (k, it) in items.iter().enumerate() {
         match it.kind {
-            Kind::Box => {
-                let g = ig.get(k).copied().unwrap_or(0);
-                seg = Some(seg.map_or((g, g), |(a, _)| (a, g)));
-                w += it.w - it.sh.iter().sum::<f64>();
-            }
+            Kind::Box => seg.push((ig.get(k).copied().unwrap_or(0), it.w - it.sh.iter().sum::<f64>())),
             Kind::Penalty if it.p >= INF => {}
             Kind::Glue | Kind::Penalty => {
-                if let Some((a, b)) = seg.take()
-                    && w > measure + FIT_EPS
-                {
-                    let marks = out.get_or_insert_with(|| vec![false; glyphs.len()]);
-                    for i in a..b {
-                        let (Some(g), Some(next)) = (glyphs.get(i), glyphs.get(i + 1)) else { continue };
-                        let ok = !g.no_break
-                            && g.break_after != Some(false)
-                            && next.ch != SOFT_HYPHEN
-                            && !is_forced(next.ch)
-                            && kinsoku_allows(g.ch, next.ch);
-                        if let Some(m) = marks.get_mut(i) {
-                            *m = ok;
+                let word = std::mem::take(&mut seg);
+                let w: f64 = word.iter().map(|b| b.1).sum();
+                let (Some(&(a, _)), Some(&(b, _))) = (word.first(), word.last()) else { continue };
+                if w <= measure + FIT_EPS {
+                    continue;
+                }
+                let address = address.get_or_insert_with(|| address_glyphs(glyphs));
+                let marks = out.get_or_insert_with(|| vec![InWord::None; glyphs.len()]);
+                // The word's parts between the dots of an address.
+                let mut from = a;
+                for i in a..=b {
+                    if i == b || address_dot(glyphs, address, i) {
+                        let part: f64 = word.iter().filter(|(g, _)| (from..=i).contains(g)).map(|b| b.1).sum();
+                        if part > measure + FIT_EPS {
+                            for j in from..i {
+                                let (Some(g), Some(next)) = (glyphs.get(j), glyphs.get(j + 1)) else { continue };
+                                let ok = !g.no_break
+                                    && g.break_after != Some(false)
+                                    && next.ch != SOFT_HYPHEN
+                                    && !is_forced(next.ch)
+                                    && kinsoku_allows(g.ch, next.ch);
+                                if ok && let Some(m) = marks.get_mut(j) {
+                                    *m = InWord::Emergency;
+                                }
+                            }
                         }
+                        if i < b
+                            && let Some(m) = marks.get_mut(i)
+                        {
+                            *m = InWord::Address;
+                        }
+                        from = i + 1;
                     }
                 }
-                w = 0.0;
             }
         }
     }
@@ -689,7 +765,7 @@ fn kp_pass(
             let d = target - l;
             let d = if d < 0.0 && d > -FIT_EPS { 0.0 } else { d };
             let (mut r, feasible) = tiered_ratio(d, y, z, so[b] - n.to);
-            if it.emergency && sp.justify && r > 0.0 {
+            if (it.emergency || it.address) && sp.justify && r > 0.0 {
                 // A piece of an overlong word usually has no elastic material: rate it by the
                 // space it leaves, so the fullest piece wins (the break at the last glyph that fits).
                 r = d / target;
@@ -909,6 +985,7 @@ pub fn greedy(
         return vec![Break { start: 0, end: 0, next: 0, hyphen: false, forced: true, emergency: false }];
     }
     let may_hyphenate = |hyphens: u32| sp.hyphen_limit == 0 || hyphens < sp.hyphen_limit;
+    let mut address: Option<Vec<bool>> = None;
     while start < n {
         let w = width(line).max(1.0);
         let mut x = (if sp.optical { -hang_left(&glyphs[start]) } else { 0.0 }) + glyphs[start].moji.start;
@@ -961,9 +1038,16 @@ pub fn greedy(
                     }
                     Some((p, h)) => (p, h, false),
                     None => {
-                        let at = emergency_split(glyphs, start, i);
-                        emergency = splits_a_word(glyphs, at);
-                        (at, false, false)
+                        let address = address.get_or_insert_with(|| address_glyphs(glyphs));
+                        match (start..i).rev().find(|&j| address_dot(glyphs, address, j)) {
+                            // An address breaks after its last dot that fits, with no hyphen.
+                            Some(j) => (j + 1, false, false),
+                            None => {
+                                let at = emergency_split(glyphs, start, i);
+                                emergency = splits_a_word(glyphs, at);
+                                (at, false, false)
+                            }
+                        }
                     }
                 });
                 break;

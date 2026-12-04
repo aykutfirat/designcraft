@@ -776,8 +776,9 @@ mod broken_word_tests {
         s.execute("file.new", &json!({})).unwrap();
         let text = format!("Visit {URL} today.\nA second paragraph that fits.");
         let r = s.execute("frame.create", &json!({"rect": [72, 72, 152, 400], "content": "text", "text": text, "caret": false})).unwrap();
-        // Hyphenated, the address breaks with hyphens: no fault.
-        assert!(broken(&mut s).is_empty());
+        // Hyphenation on: an address takes no hyphens, so its part too wide between dots is still
+        // broken.
+        assert_eq!(broken(&mut s).len(), 1);
         s.execute("text.select", &json!({"story": r["story"], "anchor": 0, "focus": 0})).unwrap();
         s.execute("type.para", &json!({"attrs": {"hyphenate": false}})).unwrap();
         let issues = broken(&mut s);

@@ -4258,9 +4258,11 @@ fn hyphenation_points(
     if cache.len() > 100_000 {
         cache.clear();
     }
+    // A web or email address takes no automatic hyphens: one added would change it.
+    let address = breaker::address_glyphs(glyphs);
     let mut i = 0;
     while i < glyphs.len() {
-        if !glyphs[i].is_letter() || glyphs[i].len == 0 {
+        if !glyphs[i].is_letter() || glyphs[i].len == 0 || address.get(i) == Some(&true) {
             i += 1;
             continue;
         }

@@ -8159,6 +8159,47 @@ fn keep_with_next_from_a_spanning_heading_holds_in_any_column_under_it() {
     assert!(cs.keep_violations.is_empty(), "{:?}", cs.keep_violations);
 }
 
+/// A web or email address wider than its column breaks after its dots, with no hyphen added and no
+/// word marked broken, under either composer and with hyphenation on or off; one that fits a line
+/// moves to the next line whole, and an address is never hyphenated.
+#[test]
+fn an_address_too_wide_for_its_column_breaks_after_a_dot() {
+    for composer in [Composer::Paragraph, Composer::SingleLine] {
+        for hyphenate in [false, true] {
+            for (text, width) in [
+                ("Call www.eap.example.com today", 80.0),
+                ("WWW.EAP.EXAMPLE.COM", 80.0),
+                ("www.retirement.example.com", 100.0),
+                ("Write to benefits.team@example.com now", 90.0),
+            ] {
+                let attrs = ParaAttrs { hyphenate: Some(hyphenate), composer: Some(composer), ..Default::default() };
+                let (d, sid, _) = doc_with(text, Rect::new(0.0, 0.0, width, 400.0), attrs.clone());
+                let cs = compose_story(&d, sid, &ComposeOptions::default());
+                let lines = &cs.frames[0].lines;
+                let shown: Vec<&str> = lines.iter().map(|l| &text[l.range.clone()]).collect();
+                let at = |l: &&Line| (composer, hyphenate, text, width, shown.clone(), l.range.clone());
+                assert!(lines.len() > 1, "{composer:?} {text:?}: {shown:?}");
+                for l in lines {
+                    assert!(!l.broken_word && !l.hyphenated, "{:?}", at(&l));
+                    let end = &text[..l.range.end];
+                    assert!(
+                        l.range.end == text.len() || end.ends_with('.') || end.ends_with(' ') || text[l.range.end..].starts_with(' '),
+                        "{:?}",
+                        at(&l)
+                    );
+                }
+            }
+            // An address that fits a line is set whole on the next one.
+            let text = "Visit us at www.eap.example.com";
+            let attrs = ParaAttrs { hyphenate: Some(hyphenate), composer: Some(composer), ..Default::default() };
+            let (d, sid, _) = doc_with(text, Rect::new(0.0, 0.0, 140.0, 400.0), attrs);
+            let cs = compose_story(&d, sid, &ComposeOptions::default());
+            let shown: Vec<&str> = cs.frames[0].lines.iter().map(|l| &text[l.range.clone()]).collect();
+            assert!(shown.contains(&"www.eap.example.com"), "{composer:?} {hyphenate}: {shown:?}");
+        }
+    }
+}
+
 /// A word wider than its column is broken inside, with no hyphen: the lines it ends are marked so
 /// preflight can report it, under either composer; a line ended at a space is not.
 #[test]
@@ -8177,7 +8218,11 @@ fn lines_ending_inside_a_word_too_wide_for_the_column_are_marked() {
             assert!(l.range.end > url_start && l.range.end < url_end, "{composer:?}: broken inside the address at {}", l.range.end);
             assert!(!l.hyphenated);
         }
-        assert!(lines.iter().filter(|l| !l.broken_word).all(|l| l.range.end <= url_start || l.range.end >= url_end), "{composer:?}");
+        // Inside the address, a line not marked broken ends after one of its dots.
+        assert!(
+            lines.iter().filter(|l| !l.broken_word).all(|l| l.range.end <= url_start || l.range.end >= url_end || text[..l.range.end].ends_with('.')),
+            "{composer:?}"
+        );
 
         let (d, sid, _) = doc_with("Visit the website today for more", Rect::new(0.0, 0.0, 80.0, 400.0), no_hyphens.clone());
         let cs = compose_story(&d, sid, &ComposeOptions::default());
